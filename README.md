@@ -396,15 +396,18 @@ browser is strict, and real bugs have only ever shown up in Chromium.
 - **Nothing guarantees an agent works on two conversations at once.** The relay
   forwards concurrent prompts and attributes the answers correctly, but an agent
   is free to serialise them internally, and several do.
-- **A dropped connection is not reconnected for you.** A new socket can rejoin
-  a running agent, but nothing retries automatically after a network blip —
-  reload the page.
+- **A dropped connection is retried with backoff.** A network blip schedules
+  reconnects (0.5s → 15s cap) and rejoins the same agent via its resume id. Closing
+  the last tab stops retries; another tab taking the agent over still needs
+  "Take it back".
 - **A terminal the agent started is display-only.** ACP gives a client no way to
   type into one, so neither does this. The exception is a login terminal the
   server opened for an auth method, which is the only place keystrokes go
   anywhere — see [Agent authentication](#agent-authentication).
-- **Binary-only registry agents are not installed for you.** Roughly fifteen
-  publish no `npx`/`uvx` distribution; they are listed with an explanation.
+- **Binary-only registry agents need an Install click.** Archives for this host
+  are fetched into `cache_dir` on demand (checksummed when the registry provides
+  a `sha256`). Agents with no binary for this OS still need a manual
+  `[[agents]]` entry.
 - **A form's half-filled answer does not survive a reload.** The question and
   what was finally answered do — they are part of the thread — but text typed
   into a form and not yet sent is browser-local and goes with the page.
