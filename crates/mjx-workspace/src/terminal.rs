@@ -258,6 +258,7 @@ impl Terminals {
         // flushes coalesced output every ~16 ms so a chatty build collapses
         // into fewer WebSocket writes without delaying a quiet prompt by more
         // than one frame.
+        let (output_done_tx, output_done_rx) = std::sync::mpsc::channel::<()>();
         {
             let output = output.clone();
             let events_reader = events.clone();
@@ -300,7 +301,16 @@ impl Terminals {
                         }
                     }
                 }
+                // Final flush before anyone is told the process is done, so a
+                // client waiting on TerminalExit never races an empty buffer.
+                let _ = flush_coalesced(
+                    &pending_reader,
+                    &inflight_reader,
+                    &events_reader,
+                    &id_reader,
+                );
                 stop.store(true, Ordering::Relaxed);
+                let _ = output_done_tx.send(());
             });
 
             let inflight_tick = self.output_inflight.clone();
@@ -313,7 +323,6 @@ impl Terminals {
                         break;
                     }
                 }
-                // Drain anything the reader left after EOF.
                 let _ = flush_coalesced(&pending, &inflight_tick, &events_tick, &id_tick);
             });
         }
@@ -328,6 +337,9 @@ impl Terminals {
                         signal: Some(err.to_string()),
                     },
                 };
+                // Prefer waiting for the reader's final flush; time out so a
+                // stuck reader cannot hide the exit forever.
+                let _ = output_done_rx.recv_timeout(Duration::from_secs(5));
                 let _ = events.send(WorkspaceEvent::TerminalExit {
                     terminal_id: id,
                     status: status.clone(),

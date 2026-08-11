@@ -788,9 +788,12 @@ async fn fs_and_terminal_are_served_by_the_server_not_the_browser() {
     );
 
     // A terminal really ran, and its output was streamed to the browser.
+    // Coalesced ticks may lag `TERMINAL_CREATED`, so wait for the exit (which
+    // forces a final flush) before judging what was printed.
     let created = client.wait_for_ext(ext::TERMINAL_CREATED).await;
     let terminal_id = created["terminalId"].as_str().unwrap().to_string();
     assert_eq!(created["command"], "node");
+    let _ = client.wait_for_ext(ext::TERMINAL_EXIT).await;
 
     let output: Vec<u8> = client
         .ext_notifications
