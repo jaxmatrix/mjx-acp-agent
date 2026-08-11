@@ -9,19 +9,23 @@
 //!
 //! Ported from Zed's `crates/project/src/agent_registry_store.rs` and
 //! `agent_server_store.rs`, with the `Task`/`Entity` machinery replaced by
-//! plain async and the binary-archive downloader left out (see
-//! [`Availability::NeedsManualInstall`]).
+//! plain async. Binary archives are fetched only when the operator opts in
+//! (see [`install`] and [`Availability::NeedsInstall`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod install;
 mod registry;
 
+pub use install::{install_binary, installed_command, InstallProgress};
 pub use registry::{
-    BinaryDistribution, Distribution, NpxDistribution, RegistryAgent, RegistryDocument,
+    host_target, BinaryDistribution, Distribution, NpxDistribution, RegistryAgent,
+    RegistryDocument,
 };
 
 /// The default ACP agent registry.
@@ -63,9 +67,11 @@ pub enum Availability {
         /// The program we looked for.
         program: String,
     },
-    /// The registry offers this agent only as a downloadable binary archive,
-    /// which we don't fetch. Install it yourself and add an `[[agents]]` entry
-    /// pointing at it.
+    /// A registry binary for this host is available to download. The picker
+    /// offers an Install button; nothing is fetched until that is pressed.
+    NeedsInstall,
+    /// No `npx`/`uvx` distribution and no binary for this host. Install it
+    /// yourself and add an `[[agents]]` entry pointing at it.
     NeedsManualInstall,
 }
 
@@ -128,6 +134,8 @@ pub struct Catalog {
     /// `mjx.toml` means "relative to the project", not "relative to wherever
     /// the server happened to be started".
     base_dir: PathBuf,
+    /// Where registry fetches and extracted binaries live.
+    cache_dir: PathBuf,
 }
 
 impl Catalog {
@@ -137,11 +145,28 @@ impl Catalog {
         overrides: Vec<AgentOverride>,
         registry: Option<RegistryDocument>,
     ) -> Self {
+        Self::with_cache_dir(base_dir, PathBuf::from(".mjx-cache"), overrides, registry)
+    }
+
+    /// Like [`Self::new`], but with an explicit cache directory for binary
+    /// installs and the registry snapshot.
+    pub fn with_cache_dir(
+        base_dir: impl Into<PathBuf>,
+        cache_dir: impl Into<PathBuf>,
+        overrides: Vec<AgentOverride>,
+        registry: Option<RegistryDocument>,
+    ) -> Self {
         Self {
             overrides,
             registry,
             base_dir: base_dir.into(),
+            cache_dir: cache_dir.into(),
         }
+    }
+
+    /// Where binary archives are stored.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     /// Fetches the registry, falling back to a cached copy.
@@ -200,16 +225,13 @@ impl Catalog {
             if entries.iter().any(|e| e.id == agent.id) {
                 continue;
             }
-            let command = agent.distribution.to_command();
+            let (command, availability) = self.registry_command_and_availability(agent);
             entries.push(AgentEntry {
                 id: agent.id.clone(),
                 name: agent.name.clone(),
                 description: agent.description.clone(),
                 icon: agent.icon.clone(),
-                availability: match &command {
-                    Some(command) => availability_of(command),
-                    None => Availability::NeedsManualInstall,
-                },
+                availability,
                 command: command.as_ref().map(AgentCommand::display),
                 is_local_override: false,
             });
@@ -226,18 +248,72 @@ impl Catalog {
     }
 
     /// The command for an agent id, or `None` if we don't know it or can't run
-    /// it.
+    /// it yet (still needs a binary install).
     pub fn resolve(&self, id: &str) -> Option<AgentCommand> {
         if let Some(over) = self.overrides.iter().find(|o| o.id == id) {
             return Some(self.override_command(over));
         }
-        self.registry
+        let agent = self
+            .registry
             .as_ref()?
             .agents
             .iter()
-            .find(|a| a.id == id)?
-            .distribution
-            .to_command()
+            .find(|a| a.id == id)?;
+        let (command, availability) = self.registry_command_and_availability(agent);
+        match availability {
+            Availability::Ready | Availability::MissingProgram { .. } => command,
+            Availability::NeedsInstall | Availability::NeedsManualInstall => None,
+        }
+    }
+
+    /// The binary distribution for `id` on this host, if the agent is one we
+    /// can install (no package-manager distribution, or the operator still
+    /// chose the binary path — we only install when there is no `npx`/`uvx`).
+    pub fn installable_binary(&self, id: &str) -> Option<&BinaryDistribution> {
+        if self.overrides.iter().any(|o| o.id == id) {
+            return None;
+        }
+        let agent = self
+            .registry
+            .as_ref()?
+            .agents
+            .iter()
+            .find(|a| a.id == id)?;
+        // Prefer npx/uvx when present — those need no download of ours.
+        if agent.distribution.to_command().is_some() {
+            return None;
+        }
+        agent.distribution.binary_for_this_host()
+    }
+
+    /// Downloads and extracts the binary for `id`, reporting progress.
+    pub async fn install(
+        &self,
+        id: &str,
+        progress: impl FnMut(InstallProgress),
+    ) -> Result<AgentCommand> {
+        let Some(dist) = self.installable_binary(id).cloned() else {
+            bail!("agent `{id}` has no binary distribution for this host");
+        };
+        install_binary(&self.cache_dir, id, &dist, progress)
+            .await
+            .with_context(|| format!("installing `{id}`"))
+    }
+
+    fn registry_command_and_availability(
+        &self,
+        agent: &registry::RegistryAgent,
+    ) -> (Option<AgentCommand>, Availability) {
+        if let Some(command) = agent.distribution.to_command() {
+            return (Some(command.clone()), availability_of(&command));
+        }
+        if let Some(dist) = agent.distribution.binary_for_this_host() {
+            if let Some(command) = installed_command(&self.cache_dir, &agent.id, dist) {
+                return (Some(command.clone()), availability_of(&command));
+            }
+            return (None, Availability::NeedsInstall);
+        }
+        (None, Availability::NeedsManualInstall)
     }
 
     fn override_command(&self, over: &AgentOverride) -> AgentCommand {
@@ -327,6 +403,17 @@ mod tests {
         }
     }
 
+    fn host_binary_json(cmd: &str) -> String {
+        format!(
+            r#"{{"version":"1.0.0","agents":[
+                {{"id":"opencode","name":"OpenCode","distribution":{{"binary":{{
+                    "{}":{{"archive":"https://example.com/a.tar.gz","cmd":"{cmd}","args":["acp"]}}
+                }}}}}}
+            ]}}"#,
+            host_target()
+        )
+    }
+
     #[test]
     fn a_local_override_shadows_the_registry() {
         let mut catalog = catalog_with_registry(
@@ -369,18 +456,61 @@ mod tests {
     }
 
     #[test]
-    fn binary_only_agents_report_that_they_need_installing() {
+    fn a_binary_for_this_host_is_installable() {
+        let catalog = catalog_with_registry(&host_binary_json("./opencode"));
+        let entry = &catalog.entries()[0];
+        assert_eq!(entry.availability, Availability::NeedsInstall);
+        assert!(entry.command.is_none());
+        assert!(catalog.resolve("opencode").is_none());
+        assert!(catalog.installable_binary("opencode").is_some());
+    }
+
+    #[test]
+    fn a_binary_for_another_host_stays_manual() {
         let catalog = catalog_with_registry(
             r#"{"version":"1.0.0","agents":[
                 {"id":"opencode","name":"OpenCode","distribution":{"binary":{
-                    "linux-x86_64":{"archive":"https://example.com/a.tar.gz","cmd":"./opencode","args":["acp"]}
+                    "plan9-arm":{"archive":"https://example.com/a.tar.gz","cmd":"./opencode"}
                 }}}
             ]}"#,
         );
+        assert_eq!(
+            catalog.entries()[0].availability,
+            Availability::NeedsManualInstall
+        );
+        assert!(catalog.installable_binary("opencode").is_none());
+    }
+
+    #[test]
+    fn an_extracted_binary_becomes_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let install_dir = cache
+            .join("binaries")
+            .join("opencode")
+            .join(host_target());
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let tool = install_dir.join("opencode");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tool).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tool, perms).unwrap();
+        }
+
+        let catalog = Catalog::with_cache_dir(
+            "/base",
+            &cache,
+            vec![],
+            Some(serde_json::from_str(&host_binary_json("./opencode")).unwrap()),
+        );
         let entry = &catalog.entries()[0];
-        assert_eq!(entry.availability, Availability::NeedsManualInstall);
-        assert!(entry.command.is_none());
-        assert!(catalog.resolve("opencode").is_none());
+        assert_eq!(entry.availability, Availability::Ready);
+        let command = catalog.resolve("opencode").unwrap();
+        assert_eq!(command.program, tool.display().to_string());
+        assert_eq!(command.args, ["acp"]);
     }
 
     #[test]

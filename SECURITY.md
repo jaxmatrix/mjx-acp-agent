@@ -41,13 +41,13 @@ read files, write files, and execute commands.
   every terminal `terminal/create` produces. The check is in `mjx-workspace`,
   where the write half of the PTY is simply absent on a non-interactive terminal,
   rather than in a policy the transport could be made to skip.
-- **An MCP credential never reaches the browser.** `[[mcp_servers]]` entries are
-  merged into `session/new` by the server rather than sent by the browser, so an
-  `env` or `headers` value travels server → agent only. The sidebar is told the
-  *names* of the variables and headers a server carries and never their values;
-  `ext::McpServerInfo` has nowhere to put one. The injected frame is also the one
-  thing deliberately **not** mirrored to the inspector, which renders in the
-  browser.
+- **Binary registry installs are opt-in.** `POST /api/agents/{id}/install`
+  downloads a third-party archive from the ACP registry CDN into `cache_dir`,
+  checks its `sha256` when the registry provides one, extracts it, and marks the
+  command executable. Nothing is fetched on catalog load — only when the picker
+  Install button (or that POST) is used. The archive is then executed as the
+  agent subprocess with the same privileges as every other agent.
+
 - **`transport = "acp"` keeps a credential from the agent too.** The server spawns
   that MCP server itself and the agent reaches it over ACP, so it is offered as a
   name and never as a command with an environment. It is not downgraded to stdio

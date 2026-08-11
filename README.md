@@ -224,8 +224,10 @@ start rather than hiding it.
 | `kilo` | `kilo acp` | whatever `kilo auth` needs |
 | `gemini`, `codex-acp`, +30 more | `npx …` / `uvx …` from the registry | their own credentials |
 
-Agents published only as a binary download are listed but not installed for you:
-fetch one and point an `[[agents]]` entry at it.
+Agents published only as a binary download are offered with an Install button:
+the archive is fetched into `cache_dir`, checksummed when the registry provides
+a `sha256`, and extracted. Nothing is downloaded until you ask — see
+[SECURITY.md](SECURITY.md).
 
 ## Agent authentication
 

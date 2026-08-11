@@ -16,15 +16,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use clap::Parser;
 use futures::StreamExt;
 use mjx_acp_core::ext;
 use mjx_agent_auth::AuthRegistry;
-use mjx_agent_catalog::Catalog;
+use mjx_agent_catalog::{Catalog, InstallProgress};
 use serde::{Deserialize, Serialize};
 
 mod agent_process;
@@ -226,7 +227,12 @@ async fn main() -> Result<()> {
     }
 
     let registry = Catalog::fetch_registry(&config.registry_url, &config.cache_dir).await;
-    let catalog = Catalog::new(&config.base_dir, config.agents.clone(), registry);
+    let catalog = Catalog::with_cache_dir(
+        &config.base_dir,
+        &config.cache_dir,
+        config.agents.clone(),
+        registry,
+    );
 
     let entries = catalog.entries();
     tracing::info!(
@@ -252,6 +258,7 @@ async fn main() -> Result<()> {
 
     let mut app = Router::new()
         .route("/api/agents", get(list_agents))
+        .route("/api/agents/{id}/install", post(install_agent))
         .route("/api/workspaces", get(list_workspaces))
         .route("/api/files", get(list_files))
         .route("/api/connections", get(list_connections))
@@ -325,6 +332,53 @@ async fn interrupted() {
 
 async fn list_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     axum::Json(state.catalog.entries())
+}
+
+/// Downloads a registry binary for `id`. Opt-in: nothing is fetched until this
+/// is called. Progress is streamed as SSE so a multi-megabyte archive does not
+/// look like a hung picker.
+async fn install_agent(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.catalog.installable_binary(&id).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": format!("agent `{id}` has no installable binary for this host"),
+            })),
+        )
+            .into_response();
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgress>();
+    let state_for_install = state.clone();
+    let agent_id = id.clone();
+    tokio::spawn(async move {
+        let result = state_for_install
+            .catalog
+            .install(&agent_id, |progress| {
+                let _ = tx.send(progress);
+            })
+            .await;
+        if let Err(err) = result {
+            let _ = tx.send(InstallProgress::failed(format!("{err:#}")));
+        }
+    });
+
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|progress| {
+            let data = serde_json::to_string(&progress).unwrap_or_else(|_| "{}".into());
+            (
+                Ok::<_, std::convert::Infallible>(Event::default().data(data)),
+                rx,
+            )
+        })
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// One directory an agent may be pointed at.
