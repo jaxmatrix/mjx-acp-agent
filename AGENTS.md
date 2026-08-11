@@ -148,5 +148,7 @@ node web/scripts/smoke.mjs        # drive a running server over the browser's ow
 node web/scripts/history-smoke.mjs     # the same, for session/list and session/load
 node web/scripts/sessions-smoke.mjs    # two conversations on one socket, and a reload that keeps both
 node web/scripts/auth-smoke.mjs        # a real -32000, a real PTY login, and the keystrokes that end it
+node web/scripts/browser-smoke.mjs     # the same again, in an actual headless Chromium
+scripts/ci-smoke.sh                    # every check above, against a server it starts itself
 node web/scripts/capture-fixture.mjs   # re-record fixtures/session-updates.jsonl
 ```
