@@ -69,9 +69,17 @@ impl Interceptor for WorkspaceInterceptor {
             return;
         };
         let outbox = outbox.clone();
+        let workspace = self.workspace.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
+                let release = match &event {
+                    WorkspaceEvent::TerminalOutput { chunk, .. } => Some(chunk.len()),
+                    _ => None,
+                };
                 mirror(&outbox, event);
+                if let Some(n) = release {
+                    workspace.release_terminal_output(n);
+                }
             }
         });
     }

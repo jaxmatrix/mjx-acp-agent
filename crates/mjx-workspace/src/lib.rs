@@ -124,6 +124,16 @@ impl Workspace {
         }
     }
 
+    /// Shared with the event consumer so mirrored terminal bytes release the
+    /// PTY reader's in-flight budget.
+    pub fn release_terminal_output(&self, bytes: usize) {
+        self.terminals.output_inflight().fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |current| Some(current.saturating_sub(bytes)),
+        ).ok();
+    }
+
     /// Reads a file, honouring the protocol's 1-based `line` and `limit`.
     pub fn read_text_file(
         &self,

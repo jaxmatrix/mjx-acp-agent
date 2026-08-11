@@ -12,12 +12,27 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use tokio::sync::watch;
 
 use crate::{WorkspaceError, WorkspaceEvent};
+
+/// How long to wait before flushing a coalesced PTY chunk to the browser.
+/// ~one frame; enough to collapse a chatty build into fewer WebSocket writes.
+const COALESCE_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Flush sooner than the tick if a single burst already fills this many bytes.
+const COALESCE_FLUSH_BYTES: usize = 64 * 1024;
+
+/// Cap on `TerminalOutput` bytes sitting in the events channel waiting to be
+/// mirrored. The ring buffer already bounds what is *retained*; this bounds
+/// what is *queued to send*. The reader blocks (backpressuring the PTY) when
+/// the cap is reached.
+const MAX_INFLIGHT_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// What a terminal's process ended with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,10 +106,39 @@ struct Terminal {
 }
 
 /// Every terminal belonging to one connection.
-#[derive(Default)]
 pub struct Terminals {
     terminals: Mutex<std::collections::HashMap<String, Arc<Terminal>>>,
     next_id: std::sync::atomic::AtomicU64,
+    /// Bytes of [`WorkspaceEvent::TerminalOutput`] queued but not yet mirrored.
+    output_inflight: Arc<AtomicUsize>,
+}
+
+impl Default for Terminals {
+    fn default() -> Self {
+        Self {
+            terminals: Mutex::default(),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+            output_inflight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Terminals {
+    /// Builds a set that shares an in-flight byte counter with the event
+    /// consumer, so the PTY reader can block when the socket falls behind.
+    pub fn with_output_inflight(output_inflight: Arc<AtomicUsize>) -> Self {
+        Self {
+            terminals: Mutex::default(),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+            output_inflight,
+        }
+    }
+
+    /// Shared with the workspace event consumer so mirrored bytes release the
+    /// reader's budget.
+    pub fn output_inflight(&self) -> Arc<AtomicUsize> {
+        self.output_inflight.clone()
+    }
 }
 
 /// The default output budget when the agent doesn't ask for one. Matches the
@@ -210,11 +254,20 @@ impl Terminals {
         });
 
         // portable-pty is a blocking API, so the reader and the waiter each get
-        // a blocking thread rather than being polled.
+        // a blocking thread rather than being polled. A third tick thread
+        // flushes coalesced output every ~16 ms so a chatty build collapses
+        // into fewer WebSocket writes without delaying a quiet prompt by more
+        // than one frame.
         {
             let output = output.clone();
-            let events = events.clone();
-            let id = id.clone();
+            let events_reader = events.clone();
+            let id_reader = id.clone();
+            let inflight_reader = self.output_inflight.clone();
+            let pending = Arc::new(Mutex::new(CoalesceBuffer::default()));
+            let pending_reader = pending.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_tick = stop.clone();
+
             std::thread::spawn(move || {
                 let mut buffer = [0u8; 8192];
                 loop {
@@ -223,21 +276,45 @@ impl Terminals {
                         Ok(n) => {
                             let chunk = &buffer[..n];
                             let truncated = {
-                                let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut output =
+                                    output.lock().unwrap_or_else(|e| e.into_inner());
                                 output.push(chunk);
                                 output.truncated
                             };
-                            let event = WorkspaceEvent::TerminalOutput {
-                                terminal_id: id.clone(),
-                                chunk: chunk.to_vec(),
-                                truncated,
-                            };
-                            if events.send(event).is_err() {
+                            let mut pending =
+                                pending_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            pending.bytes.extend_from_slice(chunk);
+                            pending.truncated = truncated;
+                            let overflow = pending.bytes.len() >= COALESCE_FLUSH_BYTES;
+                            drop(pending);
+                            if overflow
+                                && !flush_coalesced(
+                                    &pending_reader,
+                                    &inflight_reader,
+                                    &events_reader,
+                                    &id_reader,
+                                )
+                            {
                                 break;
                             }
                         }
                     }
                 }
+                stop.store(true, Ordering::Relaxed);
+            });
+
+            let inflight_tick = self.output_inflight.clone();
+            let events_tick = events.clone();
+            let id_tick = id.clone();
+            std::thread::spawn(move || {
+                while !stop_tick.load(Ordering::Relaxed) {
+                    std::thread::sleep(COALESCE_INTERVAL);
+                    if !flush_coalesced(&pending, &inflight_tick, &events_tick, &id_tick) {
+                        break;
+                    }
+                }
+                // Drain anything the reader left after EOF.
+                let _ = flush_coalesced(&pending, &inflight_tick, &events_tick, &id_tick);
             });
         }
 
@@ -403,6 +480,40 @@ fn exit_status(status: &portable_pty::ExitStatus) -> ExitStatus {
     }
 }
 
+#[derive(Default)]
+struct CoalesceBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+/// Sends any buffered PTY bytes as one `TerminalOutput`, honouring the
+/// in-flight cap. Returns `false` when the events channel is gone.
+fn flush_coalesced(
+    pending: &Mutex<CoalesceBuffer>,
+    inflight: &AtomicUsize,
+    events: &tokio::sync::mpsc::UnboundedSender<WorkspaceEvent>,
+    id: &str,
+) -> bool {
+    let (chunk, truncated) = {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.bytes.is_empty() {
+            return true;
+        }
+        (std::mem::take(&mut pending.bytes), pending.truncated)
+    };
+    while inflight.load(Ordering::Relaxed) + chunk.len() > MAX_INFLIGHT_OUTPUT_BYTES {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    inflight.fetch_add(chunk.len(), Ordering::Relaxed);
+    events
+        .send(WorkspaceEvent::TerminalOutput {
+            terminal_id: id.to_string(),
+            chunk,
+            truncated,
+        })
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +622,78 @@ mod tests {
             String::from_utf8_lossy(&streamed).contains("streamed"),
             "output never arrived as chunks: {:?}",
             String::from_utf8_lossy(&streamed)
+        );
+        let _ = id;
+    }
+
+    #[tokio::test]
+    async fn a_chatty_command_coalesces_output_events() {
+        let terminals = Terminals::default();
+        let (tx, mut rx) = channel();
+        // 200 KiB of printable bytes forces many 8 KiB PTY reads. Null bytes
+        // through a PTY are unreliable, so translate them first.
+        let id = terminals
+            .create(
+                TerminalSpec {
+                    command: "sh",
+                    args: &["-c".into(), "dd if=/dev/zero bs=1024 count=200 status=none | tr '\\0' a".into()],
+                    env: &[],
+                    cwd: cwd(),
+                    output_byte_limit: Some(512 * 1024),
+                    interactive: false,
+                },
+                tx,
+            )
+            .unwrap();
+
+        let mut output_events = 0usize;
+        let mut total_bytes = 0usize;
+        let release = |terminals: &Terminals, n: usize| {
+            terminals
+                .output_inflight()
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(n))
+                })
+                .ok();
+        };
+        let collected = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    WorkspaceEvent::TerminalOutput { chunk, .. } => {
+                        let n = chunk.len();
+                        total_bytes += n;
+                        output_events += 1;
+                        release(&terminals, n);
+                    }
+                    WorkspaceEvent::TerminalExit { .. } => {
+                        // The coalesce tick may still hold a tail after exit.
+                        tokio::time::sleep(COALESCE_INTERVAL + Duration::from_millis(20)).await;
+                        while let Ok(event) = rx.try_recv() {
+                            if let WorkspaceEvent::TerminalOutput { chunk, .. } = event {
+                                let n = chunk.len();
+                                total_bytes += n;
+                                output_events += 1;
+                                release(&terminals, n);
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        assert!(collected.is_ok(), "timed out collecting coalesced output");
+        // A PTY may insert a trailing newline; require the payload, not an
+        // exact length.
+        assert!(
+            total_bytes >= 200 * 1024,
+            "lost bytes while coalescing: got {total_bytes}"
+        );
+        assert!(
+            output_events < 25,
+            "expected coalescing to cut well below one-event-per-read; got {output_events}"
         );
         let _ = id;
     }
