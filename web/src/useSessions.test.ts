@@ -10,7 +10,7 @@
 
 import { describe, expect, test } from "vitest";
 
-import { EMPTY, reduce, type Action, type State } from "./useSessions";
+import { EMPTY, connectAction, reduce, type Action, type State } from "./useSessions";
 import { emptyThread } from "./acp/types";
 
 const MOCK = `mock\u0000/w`;
@@ -193,5 +193,15 @@ describe("a connection going away", () => {
 
     expect(full.connections[MOCK]?.frames).toHaveLength(2000);
     expect(full.connections[MOCK]?.frames[0]?.seq).toBe(100);
+  });
+});
+
+describe("picking an agent that is already open", () => {
+  test("opens another conversation on that socket, not a second process", () => {
+    // A second socket for the same agent and directory would take the first
+    // over. + → picker → same agent must mean a blank new conversation, not a
+    // silent return to the last chat.
+    expect(connectAction(true)).toBe("newTab");
+    expect(connectAction(false)).toBe("open");
   });
 });

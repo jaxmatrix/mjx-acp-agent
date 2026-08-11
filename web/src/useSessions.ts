@@ -68,6 +68,17 @@ export function tabKey(tab: Tab): string {
   return `${keyOf(tab)}\u0000${tab.sessionId}`;
 }
 
+/**
+ * What connecting to an agent does when a socket for it may already be live.
+ *
+ * A socket is bound to one agent and one directory, so picking the same pair
+ * again is another conversation on that socket — not a second process that
+ * would take the first over. Exported for its tests.
+ */
+export function connectAction(alreadyOpen: boolean): "newTab" | "open" {
+  return alreadyOpen ? "newTab" : "open";
+}
+
 function connectionOf(key: string): Connection {
   const [agentId = "", cwd = ""] = key.split("\u0000");
   return { agentId, cwd };
@@ -357,10 +368,10 @@ export interface Viewer {
   nameOf(tab: Tab): string;
   /** The agent behind a tab, for when more than one is open to confuse it with. */
   agentNameOf(tab: Tab): string;
-  /** Opens a connection to an agent, and a first conversation on it. */
-  connect(agentId: string, cwd: string): void;
+  /** Opens a connection to an agent, or another conversation if it is already open. */
+  connect(agentId: string, cwd: string): Promise<void>;
   /** Starts another conversation on a connection already open. */
-  newTab(connection: Connection): void;
+  newTab(connection: Connection): Promise<string | undefined>;
   /** Closes one conversation, and the connection with it if it was the last. */
   closeTab(tab: Tab): void;
 }
@@ -477,18 +488,38 @@ export function useSessions(): Viewer {
     if (state.focused) lastFocused.set(state.focused);
   }, [state.focused]);
 
+  const newTab = useCallback(async (connection: Connection): Promise<string | undefined> => {
+    const key = keyOf(connection);
+    const live = connections.current.get(key);
+    if (!live) return undefined;
+    try {
+      const opened = await live.newSession();
+      // Same as History → New: a tab the user just asked for should be the one
+      // on screen. `sessionOpened` alone leaves focus where it was once anything
+      // is already open.
+      if (opened) dispatch({ type: "focus", tab: { ...connection, sessionId: opened } });
+      return opened;
+    } catch (cause: unknown) {
+      dispatch({ type: "error", key, message: describe(cause) });
+      return undefined;
+    }
+  }, []);
+
   const connectTo = useCallback(
-    (agentId: string, cwd: string) => {
+    async (agentId: string, cwd: string): Promise<void> => {
       const connection = { agentId, cwd };
+      // Same agent and directory is the same socket. Opening it again means
+      // another blank conversation on that socket — not a return to the last
+      // chat, and not a second process that would take the first over.
+      if (connectAction(connections.current.has(keyOf(connection))) === "newTab") {
+        await newTab(connection);
+        return;
+      }
       wanted.current = [...wanted.current.filter((one) => keyOf(one) !== keyOf(connection)), connection];
       open(connection);
     },
-    [open],
+    [open, newTab],
   );
-
-  const newTab = useCallback((connection: Connection) => {
-    void connections.current.get(keyOf(connection))?.newSession();
-  }, []);
 
   const closeTab = useCallback(
     (tab: Tab) => {
