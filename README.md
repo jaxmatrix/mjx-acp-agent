@@ -40,7 +40,10 @@ Pick **Mock Agent** and ask it anything. It scripts a full turn — a thought
 block, streaming text, a file read, a plan, a diff, a permission request, a live
 terminal, and a form to fill in — so every UI surface is exercised out of the
 box. It also starts with one conversation already behind it, so **History** has
-something to open before you have had a second one. It genuinely
+something to open before you have had a second one. Open a few at once — **+**
+in the tab strip adds another agent, **New** in the history adds another
+conversation to this one, and every tab keeps running whether or not it is the
+one on screen. It genuinely
 reads and rewrites `demo/workspace/stats.js` and genuinely runs `node --test`
 against it, so the green test run at the end is real, not staged.
 
@@ -157,16 +160,18 @@ times after the next load.
 
 Two smaller consequences:
 
-- **The tab remembers which conversation it is looking at.** A reload still has
-  its `session/new` answered from the recording made when the connection
-  started, which is what makes resuming transparent to an ordinary ACP client —
-  but that is no longer the session on screen once one has been opened from the
-  history, and the relay has no way to know. A remembered session the server has
-  no thread for falls back to the recorded one.
-- **`session/update` is filtered by session id in the browser.** A fork leaves
-  the original running, so more than one conversation can be live on a
-  connection, and folding all of them into the thread on screen would put one
-  conversation's messages in another.
+- **The tab remembers every conversation it has open.** A reload still has its
+  `session/new` answered from the recording made when the connection started,
+  which is what makes resuming transparent to an ordinary ACP client — but that
+  is only one of the conversations on screen, and the relay has no way to know
+  about the rest. So the browser sends exactly one `session/new` and then one
+  `_mjx/session/replay` per conversation it remembers: every later `session/new`
+  reaches the agent, and asking once per tab would leave a real, empty session
+  behind for each of them on every reload. One that the server has no thread for
+  has been deleted or reaped; it costs that tab and not the others.
+- **`session/update` is folded into the conversation it names.** A fork leaves
+  the original running, and the viewer keeps several open deliberately, so all of
+  them are live on one connection at once.
 
 A session belongs to the directory it was started in, and an agent's history
 spans every project it has been used in — so a load, resume or fork carries
@@ -220,6 +225,46 @@ start rather than hiding it.
 
 Agents published only as a binary download are listed but not installed for you:
 fetch one and point an `[[agents]]` entry at it.
+
+## Agent authentication
+
+Most registry agents will not start until they have credentials. They say so in
+`initialize`, by advertising `authMethods`, and then answer `session/new` with
+`-32000` until one has been used.
+
+The viewer reads both. Instead of a connection failure it shows a panel naming
+every method the agent offered, which variables each wants and whether they are
+set, the documentation link the agent supplied, and — where nothing is
+configured — why each provider passed on it. An agent that needs an API key you
+have not set says so by name.
+
+**These credentials are the server operator's, not any viewer's.** They come
+from the environment the server was started in and from `mjx.toml`, and every
+browser attached acts as that one operator. Values never travel to the browser;
+only names and reasons do.
+
+How an agent gets them is pluggable. `[[auth_providers]]` entries are tried in
+order, and the first that can handle a method is the one that does:
+
+```toml
+# An API key, given to the agent when it starts.
+[[auth_providers]]
+name = "anthropic"
+kind = "env"
+agents = ["claude-acp"]           # absent = every agent
+env_from = { ANTHROPIC_API_KEY = "ANTHROPIC_API_KEY" }
+
+# An interactive login, run in a PTY you can type into from the browser.
+[[auth_providers]]
+name = "interactive"
+kind = "terminal"
+```
+
+An `env` provider contributes at spawn, because a process inherits its
+environment when it starts — a variable set after that reaches the agent only on
+the next connection, which is what the panel tells you. A `terminal` provider
+runs **the agent's own binary** with the arguments the agent asked for; nothing
+outside the server ever chooses what runs.
 
 ## Configuration
 
@@ -323,6 +368,7 @@ browser is strict, and real bugs have only ever shown up in Chromium.
 | `crates/mjx-acp-thread` | The thread model — a GPUI-free port of Zed's `acp_thread` |
 | `crates/mjx-agent-catalog` | ACP registry fetch and agent command resolution |
 | `crates/mjx-workspace` | Filesystem jail and PTY terminal manager |
+| `crates/mjx-agent-auth` | Pluggable providers for an agent's own credentials |
 | `crates/mjx-mcp` | An MCP server this process holds open, for MCP-over-ACP |
 | `crates/mjx-acp-server` | The relay: static assets, `/api/*`, `/ws`, and the pool of running agents |
 | `crates/mjx-mock-agent` | Scripted credential-free agent, for the demo and the tests |
@@ -333,16 +379,27 @@ browser is strict, and real bugs have only ever shown up in Chromium.
 
 ## Known limitations
 
-- **A reload keeps the conversation, but not the terminal scrollback.** The
-  agent outlives the socket, so refreshing rejoins the same agent and the same
-  session, and a turn that was running carries on. What a terminal printed
-  before the reload is gone, though: that lives in the workspace rather than in
-  the thread the server folds.
+- **A reload keeps the conversations, but not the terminal scrollback.** The
+  agent outlives the socket, so refreshing rejoins the same agent and every
+  conversation that was open on it, and a turn that was running carries on. What
+  a terminal printed before the reload is gone, though: that lives in the
+  workspace rather than in the thread the server folds. Within one page it now
+  survives opening another conversation and coming back, which it did not before
+  — the scrollback is held by the connection rather than by a thread a replay
+  replaces.
+- **Conversations are tabs, not panes.** Several are open and live at once, one
+  is drawn at a time, and the strip marks the ones still working. Showing two
+  side by side is a window-manager job and is not done here.
+- **Nothing guarantees an agent works on two conversations at once.** The relay
+  forwards concurrent prompts and attributes the answers correctly, but an agent
+  is free to serialise them internally, and several do.
 - **A dropped connection is not reconnected for you.** A new socket can rejoin
   a running agent, but nothing retries automatically after a network blip —
   reload the page.
-- **Terminals are display-only.** ACP gives a client no way to type into a
-  terminal the agent started, so neither does this.
+- **A terminal the agent started is display-only.** ACP gives a client no way to
+  type into one, so neither does this. The exception is a login terminal the
+  server opened for an auth method, which is the only place keystrokes go
+  anywhere — see [Agent authentication](#agent-authentication).
 - **Binary-only registry agents are not installed for you.** Roughly fifteen
   publish no `npx`/`uvx` distribution; they are listed with an explanation.
 - **A form's half-filled answer does not survive a reload.** The question and
