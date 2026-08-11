@@ -1,6 +1,6 @@
 /** The shell: pick an agent, then talk to it — as many at once as you like. */
 
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 
 import { AgentPicker } from "./components/AgentPicker";
 import { AuthPanel } from "./components/AuthPanel";
@@ -9,9 +9,15 @@ import { Inspector } from "./components/Inspector";
 import { SessionHistory } from "./components/SessionHistory";
 import { Sidebar } from "./components/Sidebar";
 import { TabStrip } from "./components/TabStrip";
-import { ThreadView } from "./components/ThreadView";
 import type { ConnectionStatus } from "./acp/agentConnection";
 import { useSessions, type TabState, type Viewer } from "./useSessions";
+
+// xterm and react-markdown dominate the bundle and are only needed once a
+// conversation is open — keep them off the agent-picker critical path.
+const ThreadView = lazy(async () => {
+  const mod = await import("./components/ThreadView");
+  return { default: mod.ThreadView };
+});
 
 export function App() {
   const viewer = useSessions();
@@ -172,12 +178,14 @@ function Conversation({
         )}
 
         <main className="app__main">
-          <ThreadView
-            thread={current.thread}
-            terminals={current.terminals}
-            onPermission={current.answerPermission}
-            onElicitation={current.answerElicitation}
-          />
+          <Suspense fallback={<p className="dim">Loading conversation…</p>}>
+            <ThreadView
+              thread={current.thread}
+              terminals={current.terminals}
+              onPermission={current.answerPermission}
+              onElicitation={current.answerElicitation}
+            />
+          </Suspense>
           <Composer
             busy={busy}
             ready={current.status.state === "ready"}

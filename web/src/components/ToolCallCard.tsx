@@ -6,15 +6,19 @@
  * that is always visible, and content that can be collapsed away.
  */
 
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { ToolKind } from "@agentclientprotocol/sdk";
 
 import { DiffView } from "./DiffView";
 import { ResourceRow } from "./Mention";
 import { PermissionPrompt } from "./PermissionPrompt";
-import { TerminalView } from "./TerminalView";
 import type { Terminals } from "../acp/terminals";
 import type { ToolCall } from "../acp/types";
+
+const TerminalView = lazy(async () => {
+  const mod = await import("./TerminalView");
+  return { default: mod.TerminalView };
+});
 
 /** A glyph per tool kind, so the timeline is scannable without reading. */
 const ICONS: Record<ToolKind, string> = {
@@ -104,7 +108,9 @@ export function ToolCallCard({
               case "terminal": {
                 const terminal = terminals[content.terminalId];
                 return terminal ? (
-                  <TerminalView key={index} terminal={terminal} />
+                  <Suspense key={index} fallback={<p className="dim">Loading terminal…</p>}>
+                    <TerminalView terminal={terminal} />
+                  </Suspense>
                 ) : (
                   <p key={index} className="dim">
                     Waiting for terminal {content.terminalId}…
