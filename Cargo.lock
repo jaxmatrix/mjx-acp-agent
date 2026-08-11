@@ -1338,6 +1338,7 @@ dependencies = [
  "base64",
  "clap",
  "futures",
+ "libc",
  "mjx-acp-core",
  "mjx-acp-thread",
  "mjx-agent-auth",

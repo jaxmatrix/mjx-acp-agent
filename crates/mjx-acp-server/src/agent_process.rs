@@ -49,6 +49,27 @@ impl AgentProcess {
             // Ctrl-C aimed at the server would kill agents mid-turn.
             .kill_on_drop(true);
 
+        // If this server is SIGKILLed, `kill_on_drop` never runs and the agent
+        // would be orphaned. On Linux, ask the kernel to deliver SIGTERM to the
+        // child when *this* process dies — covering the gap a normal Ctrl-C
+        // does not leave, because that reaches the process group already.
+        #[cfg(target_os = "linux")]
+        // Safety: runs in the child after fork, before exec. Only touches
+        // that process's own prctl state.
+        unsafe {
+            process.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Parent already gone between fork and this call: exit so
+                // we do not outlive a server that died in that window.
+                if libc::getppid() == 1 {
+                    libc::raise(libc::SIGTERM);
+                }
+                Ok(())
+            });
+        }
+
         // The agent inherits our environment so it can find its own
         // credentials the same way it would from a shell — this is why
         // `claude-acp` needs no configuration here.

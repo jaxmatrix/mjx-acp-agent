@@ -12,6 +12,7 @@ name = "mjx-acp-server"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 mjx-acp-core.workspace = true
 mjx-acp-thread.workspace = true
 mjx-agent-auth.workspace = true
