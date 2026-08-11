@@ -95,7 +95,7 @@ function Conversation({
             History ({current.sessions.length})
           </button>
         )}
-        <StatusPill status={current.status} />
+        <StatusPill status={current.status} busy={busy} />
         <button
           type="button"
           className="link-button"
@@ -108,6 +108,11 @@ function Conversation({
       </header>
 
       {current.error && <p className="callout callout--error">{current.error}</p>}
+      {current.status.state === "reconnecting" && (
+        <p className="callout">
+          Connection lost — reconnecting (attempt {current.status.attempt})…
+        </p>
+      )}
       {current.status.state === "failed" && (
         <p className="callout callout--error">Connection failed: {current.status.message}</p>
       )}
@@ -201,17 +206,17 @@ function Conversation({
 /** What the pill says, and the class that colours it, per connection state. */
 const STATUS: Record<string, { label: string; modifier?: string }> = {
   connecting: { label: "connecting…" },
+  reconnecting: { label: "reconnecting…", modifier: "failed" },
   failed: { label: "disconnected", modifier: "failed" },
   takenOver: { label: "other tab", modifier: "failed" },
   closed: { label: "closed", modifier: "failed" },
+  needsAuth: { label: "needs auth" },
 };
 
-function StatusPill({ session }: { session: ReturnType<typeof useSession> }) {
-  const { status, thread } = session;
-  const working = thread.status === "generating";
+function StatusPill({ status, busy }: { status: ConnectionStatus; busy: boolean }) {
   const { label, modifier } = STATUS[status.state] ?? {
-    label: working ? "working" : "ready",
-    modifier: working ? "in_progress" : "completed",
+    label: busy ? "working" : "ready",
+    modifier: busy ? "in_progress" : "completed",
   };
 
   // One element rather than five returns, so what is on screen can be read
@@ -221,7 +226,7 @@ function StatusPill({ session }: { session: ReturnType<typeof useSession> }) {
       className={modifier ? `pill pill--${modifier}` : "pill"}
       data-testid="status"
       data-state={status.state}
-      data-busy={working}
+      data-busy={busy}
     >
       {label}
     </span>

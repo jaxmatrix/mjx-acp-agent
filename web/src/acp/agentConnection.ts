@@ -124,6 +124,8 @@ export type ConnectionStatus =
   | { state: "failed"; message: string }
   /** Another tab attached to this agent, and this socket is being closed. */
   | { state: "takenOver" }
+  /** The socket dropped; a backoff reconnect is in flight. */
+  | { state: "reconnecting"; attempt: number }
   | { state: "closed" };
 
 /** A live connection to one agent. */
