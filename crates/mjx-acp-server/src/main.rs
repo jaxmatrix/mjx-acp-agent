@@ -33,6 +33,7 @@ mod auth;
 mod auth_interceptor;
 mod config;
 mod id_bridge;
+mod limits;
 mod mcp;
 mod mcp_host;
 mod relay;
@@ -680,9 +681,21 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, id: String, pooled: Arc<
 
     // Only text frames carry protocol. A close or a transport error ends the
     // stream, which ends the connection; pings are handled by axum itself.
+    // Oversized frames are dropped so a hostile peer cannot allocate without
+    // bound by sending one endless line.
     let incoming = stream.filter_map(|message| async move {
         match message {
-            Ok(Message::Text(text)) if !text.trim().is_empty() => Some(text.to_string()),
+            Ok(Message::Text(text)) if !text.trim().is_empty() => {
+                if text.len() > limits::MAX_FRAME_BYTES {
+                    tracing::warn!(
+                        bytes = text.len(),
+                        limit = limits::MAX_FRAME_BYTES,
+                        "dropping oversized WebSocket frame"
+                    );
+                    return Some(String::new());
+                }
+                Some(text.to_string())
+            }
             Ok(Message::Close(_)) | Err(_) => None,
             Ok(_) => Some(String::new()),
         }
