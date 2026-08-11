@@ -541,6 +541,13 @@ pub fn start<I: Interceptor>(
         let relay = relay.clone();
         tokio::spawn(async move {
             while let Ok(Some(line)) = agent_stderr.next_line().await {
+                if line.len() > crate::limits::MAX_FRAME_BYTES {
+                    tracing::warn!(
+                        bytes = line.len(),
+                        "agent stderr line exceeds frame limit; dropping"
+                    );
+                    continue;
+                }
                 tracing::debug!(target: "agent_stderr", "{line}");
                 relay
                     .outbox
@@ -554,6 +561,14 @@ pub fn start<I: Interceptor>(
         let agent_alive = agent_alive.clone();
         tokio::spawn(async move {
             while let Ok(Some(line)) = agent_stdout.next_line().await {
+                if line.len() > crate::limits::MAX_FRAME_BYTES {
+                    tracing::warn!(
+                        bytes = line.len(),
+                        limit = crate::limits::MAX_FRAME_BYTES,
+                        "agent stdout frame exceeds limit; closing agent stream"
+                    );
+                    break;
+                }
                 relay.handle(Direction::AgentToClient, line).await;
             }
             tracing::debug!("agent closed stdout");

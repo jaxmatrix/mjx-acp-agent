@@ -11,11 +11,15 @@
  * is name a variable and say whether it is set.
  */
 
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 
 import type { Terminals } from "../acp/terminals";
 import type { AuthMethodInfo, AuthState } from "../acp/types";
-import { TerminalView } from "./TerminalView";
+
+const TerminalView = lazy(async () => {
+  const mod = await import("./TerminalView");
+  return { default: mod.TerminalView };
+});
 
 export function AuthPanel({
   agentName,
@@ -93,12 +97,13 @@ export function AuthPanel({
       {Object.values(terminals)
         .filter((terminal) => terminal.interactive)
         .map((terminal) => (
-          <TerminalView
-            key={terminal.id}
-            terminal={terminal}
-            onInput={(bytes) => onTerminalInput(terminal.id, bytes)}
-            onResize={(rows, cols) => onTerminalResize(terminal.id, rows, cols)}
-          />
+          <Suspense key={terminal.id} fallback={<p className="dim">Loading terminal…</p>}>
+            <TerminalView
+              terminal={terminal}
+              onInput={(bytes) => onTerminalInput(terminal.id, bytes)}
+              onResize={(rows, cols) => onTerminalResize(terminal.id, rows, cols)}
+            />
+          </Suspense>
         ))}
     </section>
   );

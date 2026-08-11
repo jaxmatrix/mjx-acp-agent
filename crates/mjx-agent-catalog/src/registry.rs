@@ -77,8 +77,8 @@ pub struct PackageDistribution {
 /// Retained for readers coming from the registry's own naming.
 pub type NpxDistribution = PackageDistribution;
 
-/// A downloadable prebuilt binary. Recorded for the UI's benefit; we don't
-/// fetch or extract archives.
+/// A downloadable prebuilt binary. Fetched only when the operator asks —
+/// see [`crate::install`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BinaryDistribution {
     /// Archive URL.
@@ -133,7 +133,7 @@ impl Distribution {
 }
 
 /// The registry's `os-arch` key for this machine.
-fn host_target() -> String {
+pub fn host_target() -> String {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         other => other,

@@ -1,6 +1,6 @@
 /** The shell: pick an agent, then talk to it — as many at once as you like. */
 
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 
 import { AgentPicker } from "./components/AgentPicker";
 import { AuthPanel } from "./components/AuthPanel";
@@ -9,9 +9,15 @@ import { Inspector } from "./components/Inspector";
 import { SessionHistory } from "./components/SessionHistory";
 import { Sidebar } from "./components/Sidebar";
 import { TabStrip } from "./components/TabStrip";
-import { ThreadView } from "./components/ThreadView";
 import type { ConnectionStatus } from "./acp/agentConnection";
 import { useSessions, type TabState, type Viewer } from "./useSessions";
+
+// xterm and react-markdown dominate the bundle and are only needed once a
+// conversation is open — keep them off the agent-picker critical path.
+const ThreadView = lazy(async () => {
+  const mod = await import("./components/ThreadView");
+  return { default: mod.ThreadView };
+});
 
 export function App() {
   const viewer = useSessions();
@@ -95,7 +101,7 @@ function Conversation({
             History ({current.sessions.length})
           </button>
         )}
-        <StatusPill status={current.status} />
+        <StatusPill status={current.status} busy={busy} />
         <button
           type="button"
           className="link-button"
@@ -108,6 +114,11 @@ function Conversation({
       </header>
 
       {current.error && <p className="callout callout--error">{current.error}</p>}
+      {current.status.state === "reconnecting" && (
+        <p className="callout">
+          Connection lost — reconnecting (attempt {current.status.attempt})…
+        </p>
+      )}
       {current.status.state === "failed" && (
         <p className="callout callout--error">Connection failed: {current.status.message}</p>
       )}
@@ -167,12 +178,14 @@ function Conversation({
         )}
 
         <main className="app__main">
-          <ThreadView
-            thread={current.thread}
-            terminals={current.terminals}
-            onPermission={current.answerPermission}
-            onElicitation={current.answerElicitation}
-          />
+          <Suspense fallback={<p className="dim">Loading conversation…</p>}>
+            <ThreadView
+              thread={current.thread}
+              terminals={current.terminals}
+              onPermission={current.answerPermission}
+              onElicitation={current.answerElicitation}
+            />
+          </Suspense>
           <Composer
             busy={busy}
             ready={current.status.state === "ready"}
@@ -201,17 +214,17 @@ function Conversation({
 /** What the pill says, and the class that colours it, per connection state. */
 const STATUS: Record<string, { label: string; modifier?: string }> = {
   connecting: { label: "connecting…" },
+  reconnecting: { label: "reconnecting…", modifier: "failed" },
   failed: { label: "disconnected", modifier: "failed" },
   takenOver: { label: "other tab", modifier: "failed" },
   closed: { label: "closed", modifier: "failed" },
+  needsAuth: { label: "needs auth" },
 };
 
-function StatusPill({ session }: { session: ReturnType<typeof useSession> }) {
-  const { status, thread } = session;
-  const working = thread.status === "generating";
+function StatusPill({ status, busy }: { status: ConnectionStatus; busy: boolean }) {
   const { label, modifier } = STATUS[status.state] ?? {
-    label: working ? "working" : "ready",
-    modifier: working ? "in_progress" : "completed",
+    label: busy ? "working" : "ready",
+    modifier: busy ? "in_progress" : "completed",
   };
 
   // One element rather than five returns, so what is on screen can be read
@@ -221,7 +234,7 @@ function StatusPill({ session }: { session: ReturnType<typeof useSession> }) {
       className={modifier ? `pill pill--${modifier}` : "pill"}
       data-testid="status"
       data-state={status.state}
-      data-busy={working}
+      data-busy={busy}
     >
       {label}
     </span>

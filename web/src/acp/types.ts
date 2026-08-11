@@ -397,6 +397,7 @@ export interface CatalogEntry {
   availability:
     | { state: "ready" }
     | { state: "missingProgram"; program: string }
+    | { state: "needsInstall" }
     | { state: "needsManualInstall" };
   command?: string[];
   isLocalOverride: boolean;

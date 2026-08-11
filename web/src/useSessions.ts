@@ -390,12 +390,23 @@ export function useSessions(): Viewer {
   /** Which connections should be live. Kept in a ref so the effect below is
    *  the only thing that opens and closes sockets. */
   const wanted = useRef<Connection[]>(openConnections.get());
+  /** Keys closed on purpose — a tab the user dismissed must not bounce back. */
+  const intentionalClose = useRef(new Set<string>());
+  const reconnectAttempt = useRef(new Map<string, number>());
+  const reconnectTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+
+  const clearReconnect = useCallback((key: string) => {
+    const timer = reconnectTimers.current.get(key);
+    if (timer !== undefined) clearTimeout(timer);
+    reconnectTimers.current.delete(key);
+  }, []);
 
   /** Opens one socket and wires its events into the reducer. */
   const open = useCallback((connection: Connection) => {
     const key = keyOf(connection);
     if (connections.current.has(key)) return;
     const { agentId, cwd } = connection;
+    intentionalClose.current.delete(key);
 
     dispatch({ type: "connectionOpened", key });
 
@@ -429,7 +440,36 @@ export function useSessions(): Viewer {
           resume.set(agentId, cwd, info.connectionId);
           dispatch({ type: "agentInfo", key, info });
         },
-        status: (status) => dispatch({ type: "status", key, status }),
+        status: (status) => {
+          dispatch({ type: "status", key, status });
+          if (status.state === "ready" || status.state === "needsAuth") {
+            reconnectAttempt.current.set(key, 0);
+            clearReconnect(key);
+            return;
+          }
+          // takenOver is a choice another tab made. An intentional close
+          // (last tab dismissed) removes the key from `wanted`. Everything
+          // else — a network blip, a failed handshake — comes back.
+          if (status.state !== "closed" && status.state !== "failed") return;
+          if (intentionalClose.current.has(key)) return;
+          if (!wanted.current.some((one) => keyOf(one) === key)) return;
+
+          const attempt = reconnectAttempt.current.get(key) ?? 0;
+          const delay = Math.min(15_000, 500 * 2 ** attempt);
+          reconnectAttempt.current.set(key, attempt + 1);
+          clearReconnect(key);
+          dispatch({
+            type: "status",
+            key,
+            status: { state: "reconnecting", attempt: attempt + 1 },
+          });
+          const timer = setTimeout(() => {
+            reconnectTimers.current.delete(key);
+            connections.current.delete(key);
+            open(connection);
+          }, delay);
+          reconnectTimers.current.set(key, timer);
+        },
         frame: (entry) =>
           dispatch({ type: "frame", key, entry: { ...entry, seq: (seq.current += 1), at: Date.now() } }),
       },
@@ -448,13 +488,16 @@ export function useSessions(): Viewer {
       .catch((cause: unknown) => {
         dispatch({ type: "error", key, message: describe(cause) });
       });
-  }, []);
+  }, [clearReconnect]);
 
   const close = useCallback((key: string) => {
+    intentionalClose.current.add(key);
+    clearReconnect(key);
+    reconnectAttempt.current.delete(key);
     connections.current.get(key)?.close();
     connections.current.delete(key);
     dispatch({ type: "connectionClosed", key });
-  }, []);
+  }, [clearReconnect]);
 
   // Restores whatever this browser tab had open, once. The connections are the
   // seed; which conversations come back on each of them is the connection's own
@@ -564,7 +607,7 @@ export function useSessions(): Viewer {
     [state.connections, agentNameOf],
   );
 
-  const current = useCurrentTab(state, connections, dispatch, open);
+  const current = useCurrentTab(state, connections, dispatch, open, clearReconnect);
 
   return {
     tabs,
@@ -586,6 +629,7 @@ function useCurrentTab(
   connections: RefObject<Map<string, AgentConnection>>,
   dispatch: Dispatch<Action>,
   reopen: (connection: Connection) => void,
+  clearReconnect: (key: string) => void,
 ): TabState | undefined {
   const tab = state.focused;
   const key = tab ? keyOf(tab) : "";
@@ -651,9 +695,11 @@ function useCurrentTab(
     if (!tab) return;
     live?.close();
     connections.current.delete(key);
+    // close() just scheduled an auto-reconnect; this path reconnects now.
+    clearReconnect(key);
     dispatch({ type: "connectionClosed", key });
     reopen(connectionOf(key));
-  }, [live, key, tab, dispatch, connections, reopen]);
+  }, [live, key, tab, dispatch, connections, reopen, clearReconnect]);
 
   if (!tab || !connection || !live) return undefined;
 
