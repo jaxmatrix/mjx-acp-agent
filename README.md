@@ -41,9 +41,10 @@ block, streaming text, a file read, a plan, a diff, a permission request, a live
 terminal, and a form to fill in — so every UI surface is exercised out of the
 box. It also starts with one conversation already behind it, so **History** has
 something to open before you have had a second one. Open a few at once — **+**
-in the tab strip adds another agent, **New** in the history adds another
-conversation to this one, and every tab keeps running whether or not it is the
-one on screen. It genuinely
+in the tab strip opens the agent picker again: pick a new agent for another
+socket, or the same one for another blank conversation (focused when it opens).
+**New** in the history also starts a conversation on this agent, and every tab
+keeps running whether or not it is the one on screen. It genuinely
 reads and rewrites `demo/workspace/stats.js` and genuinely runs `node --test`
 against it, so the green test run at the end is real, not staged.
 

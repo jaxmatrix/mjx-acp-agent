@@ -27,6 +27,10 @@ export function TabStrip({
   busy(tab: Tab): boolean;
   onFocus(tab: Tab): void;
   onClose(tab: Tab): void;
+  /**
+   * Opens the agent picker. Picking an agent that is already connected starts
+   * another conversation on it; picking a new one opens another socket.
+   */
   onAdd(): void;
 }) {
   // A tab is named after its conversation, so which agent it is on needs
@@ -77,7 +81,7 @@ export function TabStrip({
           </span>
         );
       })}
-      <button type="button" className="tab__add" aria-label="Connect another agent" onClick={onAdd}>
+      <button type="button" className="tab__add" aria-label="Open another conversation" onClick={onAdd}>
         +
       </button>
     </nav>

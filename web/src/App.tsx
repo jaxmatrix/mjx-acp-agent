@@ -27,8 +27,7 @@ export function App() {
     return (
       <AgentPicker
         onConnect={(agentId, cwd) => {
-          viewer.connect(agentId, cwd);
-          setPicking(false);
+          void viewer.connect(agentId, cwd).then(() => setPicking(false));
         }}
         {...(viewer.tabs.length > 0 ? { onCancel: () => setPicking(false) } : {})}
       />
