@@ -187,6 +187,56 @@ export async function runTurn(first: Stream, deps: TurnDeps): Promise<StopReason
   throw new Error(`turn exceeded ${MAX_APPROVALS} approval round-trips`);
 }
 
+/**
+ * A stored message, as the `session/update` notifications that redraw it.
+ *
+ * `session/load` replays a conversation by re-emitting the updates that built
+ * it, so this is the same vocabulary the live turn uses — a replayed thread and
+ * a fresh one go through identical code in the viewer.
+ *
+ * Parts we cannot render are skipped rather than guessed at: a half-drawn tool
+ * card is worse than an absent one.
+ */
+export function* replayUpdates(message: {
+  role: string;
+  content?: { parts?: any[] };
+}): Generator<Record<string, unknown>> {
+  const speaking =
+    message.role === "user" ? "user_message_chunk" : "agent_message_chunk";
+
+  for (const part of message.content?.parts ?? []) {
+    if (part?.type === "text" && part.text) {
+      yield { sessionUpdate: speaking, content: { type: "text", text: part.text } };
+      continue;
+    }
+
+    // Tool calls are stored as an invocation part carrying both the arguments
+    // and, once it finished, the result — so one stored part becomes the two
+    // updates that a live call would have produced.
+    const call = part?.type === "tool-invocation" ? part.toolInvocation : undefined;
+    if (!call?.toolCallId) continue;
+
+    yield {
+      sessionUpdate: "tool_call",
+      toolCallId: call.toolCallId,
+      title: call.toolName,
+      kind: toolKind(call.toolName ?? ""),
+      status: call.state === "result" ? "completed" : "failed",
+      rawInput: call.args ?? {},
+    };
+    if (call.state === "result") {
+      yield {
+        sessionUpdate: "tool_call_update",
+        toolCallId: call.toolCallId,
+        status: "completed",
+        content: [
+          { type: "content", content: { type: "text", text: renderResult(call.result) } },
+        ],
+      };
+    }
+  }
+}
+
 /** The permission options offered for an approval-gated tool. */
 export function permissionOptions(): acp.PermissionOption[] {
   return [

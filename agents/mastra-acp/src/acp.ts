@@ -15,6 +15,7 @@ import {
   type PendingApproval,
   permissionOptions,
   promptText,
+  replayUpdates,
   runTurn,
 } from "./bridge.ts";
 import { agent, memory } from "./mastra.ts";
@@ -59,10 +60,14 @@ export function buildAgentApp(): acp.AgentApp {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: { name: "mjx-mastra-acp", version: "0.1.0" },
         agentCapabilities: {
-          // Advertise only what is implemented below. `loadSession` and the
-          // `sessionCapabilities` members arrive with the history commit.
-          loadSession: false,
+          loadSession: true,
           promptCapabilities: { embeddedContext: true },
+          // Only what is implemented below. The viewer reads this to decide
+          // which History buttons exist, so listing `fork` or `resume` here
+          // would render a button that answers "method not found".
+          // Members are objects, not booleans — `list: true` is not the same
+          // thing and is silently ignored.
+          sessionCapabilities: { list: {}, delete: {} },
         },
         // No credentials of our own: the model key comes from the environment
         // the server was started in, so there is nothing to prompt for.
@@ -76,6 +81,62 @@ export function buildAgentApp(): acp.AgentApp {
       sessionCwd.set(thread.id, cwd);
       log(`session/new ${thread.id} in ${cwd}`);
       return { sessionId: thread.id };
+    })
+
+    .onRequest(methods.agent.session.list, async (ctx) => {
+      // Scoped to the directory asked about — an agent's history spans every
+      // project it has been used in, and the useful answer is this one's.
+      const resourceId = ctx.params.cwd ?? undefined;
+      const { threads } = await memory.listThreads({
+        filter: resourceId ? { resourceId } : undefined,
+        orderBy: { field: "updatedAt", direction: "DESC" },
+        perPage: false,
+      });
+
+      return {
+        sessions: threads.map((thread) => ({
+          sessionId: thread.id,
+          cwd: thread.resourceId,
+          title: thread.title ?? null,
+          updatedAt: thread.updatedAt?.toISOString() ?? null,
+        })),
+      };
+    })
+
+    .onRequest(methods.agent.session.load, async (ctx) => {
+      const { sessionId, cwd } = ctx.params;
+      // A session belongs to the directory it was started in. Loading one from
+      // elsewhere is refused rather than silently answered against the wrong
+      // workspace, which is what `-32002` means to the viewer.
+      const thread = await memory.getThreadById({ threadId: sessionId });
+      if (!thread) {
+        throw new acp.RequestError(-32002, `no session ${sessionId}`);
+      }
+      if (thread.resourceId !== cwd) {
+        throw new acp.RequestError(
+          -32002,
+          `session ${sessionId} belongs to ${thread.resourceId}`,
+        );
+      }
+      sessionCwd.set(sessionId, thread.resourceId);
+
+      const { messages } = await memory.recall({ threadId: sessionId, perPage: false });
+      // These land *during* this request, before its response. Both thread
+      // models empty the session before the call goes out and refill from what
+      // arrives — replying first and replaying after would double the thread.
+      for (const message of messages) {
+        for (const update of replayUpdates(message)) {
+          await ctx.client.notify(SESSION_UPDATE, { sessionId, update } as never);
+        }
+      }
+      log(`session/load ${sessionId} replayed ${messages.length} messages`);
+      return {};
+    })
+
+    .onRequest(methods.agent.session.delete, async (ctx) => {
+      await memory.deleteThread(ctx.params.sessionId);
+      sessionCwd.delete(ctx.params.sessionId);
+      return {};
     })
 
     .onRequest(methods.agent.session.prompt, async (ctx) => {
