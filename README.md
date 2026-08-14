@@ -220,7 +220,7 @@ start rather than hiding it.
 | Agent | How it starts | Setup |
 |---|---|---|
 | `mock` | the binary in this repo | none — this is the demo agent |
-| `mastra` | `agents/mastra-acp/src/main.ts`, from source | `ANTHROPIC_API_KEY` — our own agent, see [its README](agents/mastra-acp/README.md) |
+| `mastra` | `agents/mastra-acp/src/main.ts`, from source | `OPENROUTER_API_KEY` — our own agent, see [its README](agents/mastra-acp/README.md) |
 | `claude-acp` | `npx @agentclientprotocol/claude-agent-acp` | none, if the `claude` CLI is already signed in |
 | `kilo` | `kilo acp` | whatever `kilo auth` needs |
 | `gemini`, `codex-acp`, +30 more | `npx …` / `uvx …` from the registry | their own credentials |

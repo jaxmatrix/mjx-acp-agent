@@ -20,6 +20,11 @@
 # it, so it is a working copy, not a source file.
 /demo/workspace
 
+# Real credentials. `.env.example` is the committed template; `.env` never is.
+.env
+.env.*
+!.env.example
+
 # Session history for the Mastra agent: a libsql database it writes at runtime,
 # keyed by the directory each conversation was started in.
 /agents/mastra-acp/.data

@@ -11,9 +11,16 @@ to be replaced.
 ## Running it
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-./scripts/demo.sh          # from the repo root
+cp agents/mastra-acp/.env.example agents/mastra-acp/.env   # add your keys
+./scripts/demo.sh                                          # from the repo root
 ```
+
+`.env` is gitignored and read by the agent at startup, so credentials do not have
+to be exported in every new shell.
+
+**`.env` wins over the ambient environment**, which is the opposite of the usual
+dotenv rule and is deliberate — see [Configuration](#configuration). Every
+override is logged to the agent-log pane, so it is never silent.
 
 Then pick **Mastra Agent (dev)** in the agent picker.
 
@@ -97,9 +104,13 @@ node agents/mastra-acp/smoke.mjs
 
 The smoke test drives the agent over its stdio as a real ACP client — answering
 `fs/*` and the permission prompt itself — so it needs no server and no browser.
-Without `ANTHROPIC_API_KEY` it checks the protocol and reports the model-dependent
-checks as skipped; with a key it also covers a real turn, the tool round-trip and
-replay.
+Without `OPENROUTER_API_KEY` it checks the protocol and reports the
+model-dependent checks as skipped; with a key it also covers a real turn, the tool
+round-trip, the approval round-trip and replay.
+
+Assertions about streamed text join the chunks before matching. Chunk boundaries
+are arbitrary — a model saying `xyzzy` may send `xy` then `zzy` — so matching
+against any single chunk fails at random.
 
 The typecheck is not optional decoration: it enforces `erasableSyntaxOnly` and
 `rewriteRelativeImportExtensions`, which are what keep the no-build-step trick
@@ -107,11 +118,24 @@ working. Code that passes `tsc` here is code Node will run.
 
 ## Configuration
 
-Everything comes from the environment of the **server**, because a subprocess
-inherits it — see [`.env.example`](.env.example). Nothing about this agent's
-credentials belongs in `mjx.toml`.
+Credentials come from `.env` beside this package (gitignored), or from the
+environment of the **server**, because a subprocess inherits it. Variables the
+file does not mention are left alone.
 
-- `ANTHROPIC_API_KEY` — required.
+Where both set the same variable, **the file wins**. That inverts the usual
+dotenv convention on purpose: a machine-wide export is incidental to this agent,
+while a file sitting beside it was written for it. The failure this prevents is
+not hypothetical — a stale `LANGFUSE_PUBLIC_KEY` in a shell routes every trace
+into a *different project on the same Langfuse host*, while the exporter reports
+success throughout. Each override is logged with a fingerprint of both values, so
+the shadowing is visible either way.
+
+See [`.env.example`](.env.example). Nothing about this agent's credentials
+belongs in `mjx.toml`.
+
+- `OPENROUTER_API_KEY` — required. The model is reached through OpenRouter;
+  Mastra's model router knows the provider and reads this variable itself, so
+  there is no provider package to install.
 - `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` — optional.
   With both keys set, every turn is traced; with neither, tracing is not
   constructed at all and the agent runs exactly as before.

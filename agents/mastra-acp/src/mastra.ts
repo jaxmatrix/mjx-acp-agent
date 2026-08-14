@@ -5,7 +5,6 @@
  * the agent does; this file is where the model, the instructions and the tools
  * live.
  */
-import { anthropic } from "@ai-sdk/anthropic";
 import { Agent } from "@mastra/core/agent";
 import { Mastra } from "@mastra/core/mastra";
 import { LangfuseExporter } from "@mastra/langfuse";
@@ -39,9 +38,13 @@ export const agent = new Agent({
     "new contents rather than a fragment — it replaces the file.",
     "Be concise: say what you found or changed, not what you are about to do.",
   ].join("\n"),
-  // Thinking is adaptive by default on this model, and temperature/top_p are
-  // rejected — there is deliberately nothing to configure here.
-  model: anthropic("claude-opus-5"),
+  // Routed through OpenRouter: Mastra's model router already knows the provider
+  // and reads OPENROUTER_API_KEY itself, so this needs no provider package of
+  // its own. The trailing two segments are OpenRouter's own model id.
+  //
+  // Thinking is adaptive by default on this model and temperature/top_p are
+  // rejected, so there is deliberately nothing else to configure.
+  model: "openrouter/anthropic/claude-opus-5",
   memory,
   tools,
 });

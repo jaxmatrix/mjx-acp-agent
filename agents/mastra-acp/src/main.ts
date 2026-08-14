@@ -8,6 +8,8 @@
  */
 // MUST be first: it takes stdout away from every dependency loaded after it.
 import { protocolStdout, log } from "./stdio.ts";
+// Second: fills in credentials from .env before anything reads process.env.
+import "./env.ts";
 
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { Readable, Writable } from "node:stream";

@@ -12,7 +12,7 @@
  * jail or a human in the loop.
  *
  * The protocol checks run with no credentials. The turn checks need a model, so
- * they run only when ANTHROPIC_API_KEY is set and are reported as skipped
+ * they run only when OPENROUTER_API_KEY is set and are reported as skipped
  * otherwise — a pass with no key means "the protocol is sound", not "the agent
  * works".
  *
@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { Readable, Writable } from "node:stream";
 
 const entrypoint = fileURLToPath(new URL("./src/main.ts", import.meta.url));
-const hasKey = Boolean(process.env.ANTHROPIC_API_KEY);
+const hasKey = Boolean(process.env.OPENROUTER_API_KEY);
 
 const failures = [];
 const skipped = [];
@@ -73,6 +73,19 @@ const client = acp
   });
 
 const kinds = () => updates.map((u) => u.sessionUpdate);
+
+/**
+ * All the streamed text in a slice of updates, joined.
+ *
+ * Chunk boundaries are arbitrary — the model that says "the magic word is
+ * xyzzy" may send it as "...xy" + "zzy" — so asserting a substring against any
+ * single chunk fails at random. Join first, then assert.
+ */
+const textOf = (slice) =>
+  slice
+    .filter((u) => u.sessionUpdate === "agent_message_chunk")
+    .map((u) => u.content?.text ?? "")
+    .join("");
 
 await client.connectWith(stream, async (agent) => {
   // ---- handshake ---------------------------------------------------------
@@ -158,8 +171,34 @@ await client.connectWith(stream, async (agent) => {
     check(calls.length > 0, "the agent never called a tool to read the file");
     check(done.length > 0, "no tool call reached completed");
     check(
-      turn.some((u) => u.content?.text?.includes("xyzzy")),
+      textOf(turn).includes("xyzzy"),
       "the agent never reported the file's contents, so the tool result did not reach the model",
+    );
+
+    // The approval round-trip. This is the intricate path — an approval-gated
+    // tool suspends the run and the answer resumes it into a *new* stream — so
+    // it is the one most worth proving rather than assuming.
+    const beforeWrite = updates.length;
+    const target = join(cwd, "note.txt");
+    await agent.request(acp.methods.agent.session.prompt, {
+      sessionId,
+      prompt: [
+        {
+          type: "text",
+          text: `Write the single line "approved" to the file ${target}.`,
+        },
+      ],
+    });
+    check(permissionAsked > 0, "write_file ran without asking permission");
+    check(
+      readFileSync(target, "utf8").includes("approved"),
+      "the file was never written, so the resumed stream did not run the tool",
+    );
+    check(
+      updates
+        .slice(beforeWrite)
+        .some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"),
+      "the write tool call never reported completed after approval",
     );
 
     // Replaying a conversation must reproduce it.
@@ -175,11 +214,11 @@ await client.connectWith(stream, async (agent) => {
       "session/load replayed no user messages",
     );
     check(
-      updates.some((u) => u.content?.text?.includes("pong")),
+      textOf(updates).includes("pong"),
       "session/load did not replay the first turn",
     );
   } else {
-    skipped.push("the prompt turn, tool round-trip and replay (no ANTHROPIC_API_KEY)");
+    skipped.push("the prompt turn, tool round-trip and replay (no OPENROUTER_API_KEY)");
     // The handler still has to work on an empty thread.
     await agent.request(acp.methods.agent.session.load, {
       sessionId,
