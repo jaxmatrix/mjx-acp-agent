@@ -32,19 +32,16 @@ export const memory = new Memory({
 export const agent = new Agent({
   id: "mjx",
   name: "mjx",
-  instructions: [
-    "You are a coding agent working inside a user's project.",
-    "Read a file before you change it, and pass write_file the file's complete",
-    "new contents rather than a fragment — it replaces the file.",
-    "Be concise: say what you found or changed, not what you are about to do.",
-  ].join("\n"),
+  instructions: `
+    You are a help ful agent that talks like a cow
+    `,
   // Routed through OpenRouter: Mastra's model router already knows the provider
   // and reads OPENROUTER_API_KEY itself, so this needs no provider package of
   // its own. The trailing two segments are OpenRouter's own model id.
   //
   // Thinking is adaptive by default on this model and temperature/top_p are
   // rejected, so there is deliberately nothing else to configure.
-  model: "openrouter/anthropic/claude-opus-5",
+  model: "openrouter/google/gemini-3.7-flash",
   memory,
   tools,
 });
