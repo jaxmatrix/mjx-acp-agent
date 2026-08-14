@@ -7,7 +7,10 @@
  */
 import { anthropic } from "@ai-sdk/anthropic";
 import { Agent } from "@mastra/core/agent";
+import { Mastra } from "@mastra/core/mastra";
+import { LangfuseExporter } from "@mastra/langfuse";
 import { LibSQLStore } from "@mastra/libsql";
+import { Observability } from "@mastra/observability";
 import { Memory } from "@mastra/memory";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -42,3 +45,49 @@ export const agent = new Agent({
   memory,
   tools,
 });
+
+/**
+ * Tracing, when there are keys for it.
+ *
+ * Built conditionally rather than relying on the exporter to no-op: an agent
+ * that will not start without Langfuse credentials is a worse agent, and "runs
+ * with nothing configured" is the property that makes this thing easy to try.
+ *
+ * A `SensitiveDataFilter` is applied to every configured instance by default,
+ * so prompts carrying an API key do not walk out to the exporter.
+ */
+const tracing =
+  process.env.LANGFUSE_PUBLIC_KEY && process.env.LANGFUSE_SECRET_KEY
+    ? new Observability({
+        configs: {
+          langfuse: {
+            serviceName: "mjx-mastra-acp",
+            // Keys and base URL are read from the environment by the exporter.
+            exporters: [new LangfuseExporter()],
+          },
+        },
+      })
+    : undefined;
+
+/**
+ * Registering the agent on a Mastra instance is what wires tracing into it —
+ * the agent alone has nowhere to send spans.
+ */
+export const mastra = new Mastra({
+  agents: { mjx: agent },
+  observability: tracing,
+  // The default logger writes to stdout, which belongs to the protocol.
+  logger: false,
+});
+
+/**
+ * Ships whatever tracing has buffered.
+ *
+ * This process is short-lived — one per connection — and dies when the socket
+ * closes, which is early enough to lose the turn that just finished. So the
+ * caller flushes at the end of each turn and again on the way out, rather than
+ * trusting the exporter's own interval to win the race against exit.
+ */
+export async function flushTracing(): Promise<void> {
+  await tracing?.flush();
+}

@@ -18,7 +18,7 @@ import {
   replayUpdates,
   runTurn,
 } from "./bridge.ts";
-import { agent, memory } from "./mastra.ts";
+import { agent, flushTracing, memory } from "./mastra.ts";
 import { log } from "./stdio.ts";
 import { ACP_CONTEXT_KEY, type AcpHandle } from "./tools.ts";
 
@@ -208,6 +208,8 @@ export function buildAgentApp(): acp.AgentApp {
         throw acp.RequestError.internalError({ details: detail }, detail);
       } finally {
         running.delete(sessionId);
+        // Bounds trace loss to at most the turn in flight when the tab closes.
+        await flushTracing();
       }
     })
 
