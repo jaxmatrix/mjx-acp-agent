@@ -6,6 +6,7 @@
   "license": "GPL-3.0-or-later",
   "description": "A Mastra agent that speaks the Agent Client Protocol over stdio.",
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "smoke": "node smoke.mjs"
   },
   "dependencies": {
@@ -20,6 +21,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.1.2",
+    "typescript": "^5.9.3",
     "ws": "^8.21.1"
   }
 }

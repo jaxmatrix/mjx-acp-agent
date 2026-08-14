@@ -8,15 +8,31 @@
  */
 import * as acp from "@agentclientprotocol/sdk";
 import { PROTOCOL_VERSION, methods } from "@agentclientprotocol/sdk";
+import { RequestContext } from "@mastra/core/request-context";
+import {
+  REQUEST_PERMISSION,
+  SESSION_UPDATE,
+  type PendingApproval,
+  permissionOptions,
+  promptText,
+  runTurn,
+} from "./bridge.ts";
 import { agent, memory } from "./mastra.ts";
-import { SESSION_UPDATE, promptText, pumpStream } from "./bridge.ts";
 import { log } from "./stdio.ts";
+import { ACP_CONTEXT_KEY, type AcpHandle } from "./tools.ts";
 
 /** Sessions are threads; the directory they belong to is the memory resource. */
 const sessionCwd = new Map<string, string>();
 
 /** In-flight turns, so `session/cancel` has something to cancel. */
 const running = new Map<string, AbortController>();
+
+/**
+ * What the client said it could do. The relay adds `fs` and `terminal` to every
+ * `initialize` on the way past, because it answers those itself — but an agent
+ * that assumes so would hang against a client that does not.
+ */
+let can = { readFile: false, writeFile: false, terminal: false };
 
 function cwdOf(sessionId: string): string {
   const cwd = sessionCwd.get(sessionId);
@@ -30,19 +46,29 @@ export function buildAgentApp(): acp.AgentApp {
   return acp
     .agent({ name: "mjx-mastra-acp" })
 
-    .onRequest(methods.agent.initialize, () => ({
-      protocolVersion: PROTOCOL_VERSION,
-      agentInfo: { name: "mjx-mastra-acp", version: "0.1.0" },
-      agentCapabilities: {
-        // Advertise only what is implemented below. `loadSession` and the
-        // `sessionCapabilities` members arrive with the history commit.
-        loadSession: false,
-        promptCapabilities: { embeddedContext: true },
-      },
-      // No credentials of our own: the model key comes from the environment the
-      // server was started in, so there is nothing for the viewer to prompt for.
-      authMethods: [],
-    }))
+    .onRequest(methods.agent.initialize, (ctx) => {
+      const client = ctx.params.clientCapabilities ?? {};
+      can = {
+        readFile: Boolean(client.fs?.readTextFile),
+        writeFile: Boolean(client.fs?.writeTextFile),
+        terminal: Boolean(client.terminal),
+      };
+      log(`initialize: client can ${JSON.stringify(can)}`);
+
+      return {
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: "mjx-mastra-acp", version: "0.1.0" },
+        agentCapabilities: {
+          // Advertise only what is implemented below. `loadSession` and the
+          // `sessionCapabilities` members arrive with the history commit.
+          loadSession: false,
+          promptCapabilities: { embeddedContext: true },
+        },
+        // No credentials of our own: the model key comes from the environment
+        // the server was started in, so there is nothing to prompt for.
+        authMethods: [],
+      };
+    })
 
     .onRequest(methods.agent.session.new, async (ctx) => {
       const cwd = ctx.params.cwd;
@@ -61,16 +87,51 @@ export function buildAgentApp(): acp.AgentApp {
       // A dropped connection should stop the model too, not just the request.
       ctx.signal.addEventListener("abort", () => abort.abort(), { once: true });
 
-      try {
-        const stream = await agent.stream(promptText(ctx.params.prompt), {
-          memory: { thread: sessionId, resource: cwd },
-          abortSignal: abort.signal,
-        });
+      const handle: AcpHandle = { sessionId, client: ctx.client, can };
+      const requestContext = new RequestContext([[ACP_CONTEXT_KEY, handle]]);
+      const shared = {
+        memory: { thread: sessionId, resource: cwd },
+        requestContext,
+        abortSignal: abort.signal,
+      };
 
-        const stopReason = await pumpStream(stream.fullStream, {
+      try {
+        const first = await agent.stream(promptText(ctx.params.prompt), shared);
+
+        const stopReason = await runTurn(first.fullStream, {
           sessionId,
           notify: (update) =>
             ctx.client.notify(SESSION_UPDATE, { sessionId, update } as never),
+
+          ask: async (pending) => {
+            const res = await ctx.client.request(REQUEST_PERMISSION, {
+              sessionId,
+              toolCall: {
+                toolCallId: pending.toolCallId,
+                title: pending.toolName,
+                rawInput: pending.args,
+              },
+              options: permissionOptions(),
+            });
+            // "cancelled" means the user closed the prompt rather than choosing;
+            // treat anything that is not an explicit allow as a refusal.
+            return (
+              res.outcome?.outcome === "selected" &&
+              res.outcome.optionId === "allow"
+            );
+          },
+
+          approve: async (pending: PendingApproval) =>
+            (await agent.approveToolCall({ ...shared, runId: first.runId, toolCallId: pending.toolCallId }))
+              .fullStream,
+
+          decline: async (pending: PendingApproval) =>
+            (await agent.declineToolCall({
+              ...shared,
+              runId: first.runId,
+              toolCallId: pending.toolCallId,
+              reason: "The user declined this action.",
+            })).fullStream,
         });
 
         return { stopReason: abort.signal.aborted ? "cancelled" : stopReason };

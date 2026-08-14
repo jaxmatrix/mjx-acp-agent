@@ -12,6 +12,7 @@ import { Memory } from "@mastra/memory";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { tools } from "./tools.ts";
 
 /**
  * Sessions are persisted here, keyed by the directory they were started in — so
@@ -31,10 +32,13 @@ export const agent = new Agent({
   name: "mjx",
   instructions: [
     "You are a coding agent working inside a user's project.",
+    "Read a file before you change it, and pass write_file the file's complete",
+    "new contents rather than a fragment — it replaces the file.",
     "Be concise: say what you found or changed, not what you are about to do.",
   ].join("\n"),
   // Thinking is adaptive by default on this model, and temperature/top_p are
   // rejected — there is deliberately nothing to configure here.
   model: anthropic("claude-opus-5"),
   memory,
+  tools,
 });
