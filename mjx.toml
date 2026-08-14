@@ -42,6 +42,20 @@ description = "Scripted agent that refuses until authenticated. Exercises the au
 command = "target/debug/mjx-mock-agent"
 args = ["--needs-auth"]
 
+# Our own agent, in the repo under agents/mastra-acp. Run straight from source:
+# `command` resolves relative to this file, the shebang runs it under node, and
+# node strips the TypeScript itself — so there is no build step and no watcher.
+# Editing the source and opening a new tab is the whole dev loop, because every
+# connection spawns a fresh subprocess.
+#
+# Needs ANTHROPIC_API_KEY in the environment the server was started in; see
+# agents/mastra-acp/.env.example.
+[[agents]]
+id = "mastra"
+name = "Mastra Agent (dev)"
+description = "Our agent, built on Mastra. Run from source, no build step."
+command = "agents/mastra-acp/src/main.ts"
+
 [[agents]]
 id = "kilo"
 name = "Kilo"
