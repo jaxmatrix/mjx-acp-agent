@@ -91,4 +91,59 @@ export const writeFile = createTool({
   },
 });
 
-export const tools = { read_file: readFile, write_file: writeFile };
+export const runCommand = createTool({
+  id: "run_command",
+  description:
+    "Run a command in the user's workspace and return its output and exit code. " +
+    "Use this for builds, tests and any other shell work.",
+  // Running a command can do anything writing a file can, so it asks too.
+  requireApproval: true,
+  inputSchema: z.object({
+    command: z.string().describe("The program to run, e.g. 'node' or 'git'."),
+    args: z.array(z.string()).optional().describe("Arguments to the program."),
+    cwd: z.string().optional().describe("Absolute working directory. Defaults to the session's."),
+  }),
+  execute: async ({ command, args, cwd }, context) => {
+    const acpHandle = handleFrom(context);
+    if (!acpHandle.can.terminal) {
+      return { error: "This client cannot run commands." };
+    }
+    const { sessionId, client } = acpHandle;
+
+    const { terminalId } = await client.request(methods.client.terminal.create, {
+      sessionId,
+      command,
+      args: args ?? [],
+      cwd: cwd ?? null,
+    });
+
+    try {
+      // The client streams the PTY to the browser as it runs — this only waits
+      // for the end and then collects what was produced.
+      const exit = await client.request(methods.client.terminal.waitForExit, {
+        sessionId,
+        terminalId,
+      });
+      const out = await client.request(methods.client.terminal.output, {
+        sessionId,
+        terminalId,
+      });
+      return {
+        output: out.output,
+        truncated: out.truncated,
+        exitCode: exit.exitCode ?? null,
+        signal: exit.signal ?? null,
+      };
+    } finally {
+      // A terminal outlives the request that made it, so leaving it unreleased
+      // leaks a PTY per command for the life of the connection.
+      await client.request(methods.client.terminal.release, { sessionId, terminalId });
+    }
+  },
+});
+
+export const tools = {
+  read_file: readFile,
+  write_file: writeFile,
+  run_command: runCommand,
+};
