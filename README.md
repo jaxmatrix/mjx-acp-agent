@@ -220,6 +220,7 @@ start rather than hiding it.
 | Agent | How it starts | Setup |
 |---|---|---|
 | `mock` | the binary in this repo | none — this is the demo agent |
+| `mastra` | `agents/mastra-acp/src/main.ts`, from source | `ANTHROPIC_API_KEY` — our own agent, see [its README](agents/mastra-acp/README.md) |
 | `claude-acp` | `npx @agentclientprotocol/claude-agent-acp` | none, if the `claude` CLI is already signed in |
 | `kilo` | `kilo acp` | whatever `kilo auth` needs |
 | `gemini`, `codex-acp`, +30 more | `npx …` / `uvx …` from the registry | their own credentials |
@@ -342,7 +343,14 @@ npm --prefix web test             # 191 tests
 npm --prefix web run typecheck
 
 npm --prefix web run dev          # hot reload against a `cargo run` server
+
+npm  --prefix agents/mastra-acp run typecheck   # our own agent
+node agents/mastra-acp/smoke.mjs                # drives it over stdio, no server needed
 ```
+
+The agent in `agents/mastra-acp` runs straight from its TypeScript source —
+Node strips the types — so there is nothing to rebuild between edits. Since every
+connection spawns a fresh subprocess, opening a new tab picks up the change.
 
 Three test tiers, described in [CONTRIBUTING.md](CONTRIBUTING.md):
 
