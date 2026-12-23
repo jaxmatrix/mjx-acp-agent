@@ -202,7 +202,9 @@ pub async fn run_turn(agent: &Agent, session_id: &str, params: &Value) -> &'stat
     beat(300).await;
     stream_text(agent, session_id, "Let me run the tests to confirm.\n\n").await;
 
+    bail_if_cancelled!();
     let approved = ask_permission(agent, session_id).await;
+    bail_if_cancelled!();
     if !approved {
         agent.update(
             session_id,
@@ -456,7 +458,8 @@ async fn ask_permission(agent: &Agent, session_id: &str) -> bool {
     );
 
     let reply = agent
-        .request(
+        .request_until_cancelled(
+            session_id,
             method::client::SESSION_REQUEST_PERMISSION,
             json!({
                 "sessionId": session_id,
@@ -470,7 +473,9 @@ async fn ask_permission(agent: &Agent, session_id: &str) -> bool {
         )
         .await;
 
-    let Ok(result) = reply else { return false };
+    let Some(Ok(result)) = reply else {
+        return false;
+    };
     let Ok(value) = serde_json::from_str::<Value>(result.get()) else {
         return false;
     };

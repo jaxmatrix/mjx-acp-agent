@@ -168,6 +168,25 @@ function isChoice(value: unknown): value is Choice {
   );
 }
 
+/** Session pins contain references only, never instructions or chat content. */
+export function botPins(agentId: string, cwd: string, connectionId: string, storage = safeSessionStorage()) {
+  const key = (id: string) => `mjx.bot.${JSON.stringify([agentId, cwd, connectionId, id])}`;
+  return {
+    get: (id: string) => read(storage, key(id)),
+    set: (id: string, value: { binding: string; id: string; revision: number; lesson?: import("./skills").LessonPin }) => {
+      const { binding, id: bot, revision, lesson } = value;
+      write(storage, key(id), JSON.stringify({ binding, id: bot, revision,
+        lesson: lesson && { skill: lesson.skill, version: lesson.version, digest: lesson.digest } }));
+    },
+    review: (id: string) => read(storage, `review.${key(id)}`),
+    setReview: (id: string, pending?: string) => write(storage, `review.${key(id)}`, pending),
+    remove: (id: string) => {
+      write(storage, key(id), undefined);
+      write(storage, `review.${key(id)}`, undefined);
+    },
+  };
+}
+
 function resumeKey(agentId: string, cwd: string): string {
   return `mjx.resume.${agentId}.${cwd}`;
 }

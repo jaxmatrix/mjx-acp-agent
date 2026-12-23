@@ -7,6 +7,7 @@
 
 import * as acp from "@agentclientprotocol/sdk";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
+import type { TurnReceipt, TurnRuntime } from "./turnRuntime";
 import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-client";
 
 import {
@@ -23,6 +24,9 @@ import {
   websocketUrl,
   type ConnectOptions,
 } from "./connection";
+import { botPins } from "./resume";
+import { restoreBot } from "./botRevision";
+import { withSkills, type LessonPin, type SkillLock } from "./skills";
 import { threadFromReplay } from "./replay";
 import {
   addTerminal,
@@ -128,8 +132,53 @@ export type ConnectionStatus =
   | { state: "reconnecting"; attempt: number }
   | { state: "closed" };
 
+export interface BotRun {
+  lesson?: LessonPin;
+  binding?: string;
+  id: string;
+  revision: number;
+  definition: {
+    name: string;
+    mode: "default" | "append" | "override";
+    instructions: string;
+    skills?: SkillLock;
+  };
+}
+
 /** A live connection to one agent. */
 export class AgentConnection {
+  readonly #botRuns = new Map<string, BotRun>();
+  readonly #unresolvedPins = new Set<string>();
+  #pins?: ReturnType<typeof botPins>;
+
+  async #restorePin(sessionId: string): Promise<void> {
+    if (!this.#resumed || this.#botRuns.has(sessionId)) return;
+    const raw = this.#pins?.get(sessionId);
+    if (raw === undefined) {
+      if (this.#unresolvedPins.has(sessionId)) throw new Error("Missing bot revision reference");
+      return;
+    }
+    const run = await restoreBot(raw);
+    this.#validatePrompt(run.definition);
+    await withSkills(run.definition, run.binding, run.lesson, true);
+    if (this.#pins?.get(sessionId) !== raw) throw new Error("Bot binding changed");
+    this.#unresolvedPins.delete(sessionId);
+    this.#botRuns.set(sessionId, run);
+  }
+
+  botRun(sessionId: string): BotRun | undefined {
+    return this.#botRuns.get(sessionId);
+  }
+
+  async startBot(run: BotRun): Promise<string> {
+    const pinned = structuredClone(run);
+    this.#validatePrompt(pinned.definition);
+    const id = await this.newSession(await withSkills(pinned.definition, pinned.binding, pinned.lesson));
+    if (!id) throw new Error("Bot session did not open");
+    this.#botRuns.set(id, pinned);
+    if (pinned.binding) this.#pins?.set(id, { binding: pinned.binding, id: pinned.id, revision: pinned.revision, lesson: pinned.lesson });
+    return id;
+  }
   #connection?: acp.ClientConnection;
   #agent?: acp.ClientContext;
   /**
@@ -161,8 +210,8 @@ export class AgentConnection {
   #events: ConnectionEvents;
   /** Resolvers for permission prompts the user hasn't answered yet. */
   #pendingPermissions = new Map<
-    string,
-    { sessionId: string; resolve: (optionId: string | null) => void }
+    string | number,
+    { sessionId: string; toolCallId: string; resolve: (optionId: string | null) => void }
   >();
   /**
    * Resolvers for elicitations the user hasn't answered yet, keyed by request id.
@@ -212,7 +261,62 @@ export class AgentConnection {
    */
   #cwd = "";
 
-  constructor(events: ConnectionEvents, memory?: OpenSessions) {
+  readonly #runtime?: TurnRuntime;
+  readonly #compactions = new Map<string, Set<string>>();
+  readonly #reviews = new Map<string, string>();
+
+  // Object identity prevents a late receipt from surviving disable/re-enable.
+  readonly #receipts = new Map<string, { latest: TurnReceipt | null }>();
+
+  turnReceipt(sessionId: string) {
+    return this.#receipts.get(sessionId)?.latest;
+  }
+
+  setTurnReceipts(sessionId: string, enabled: boolean): void {
+    if (!this.#runtime || !this.#threads.has(sessionId)) return;
+    if (enabled) this.#receipts.set(sessionId, { latest: null });
+    else this.#receipts.delete(sessionId);
+    this.#update(sessionId, thread => ({ ...thread }));
+  }
+
+  checkpointRevision(sessionId: string) {
+    return this.#runtime?.checkpointRevision?.(sessionId);
+  }
+
+  setCheckpoint(sessionId: string, pin?: { binding: string; revision: number }): void {
+    if (!this.#runtime?.setCheckpoint || !this.#threads.has(sessionId)) return;
+    this.#preparing.get(sessionId)?.abort();
+    this.#runtime.setCheckpoint(sessionId, pin);
+    this.#update(sessionId, thread => ({ ...thread }));
+  }
+
+  reviewId(sessionId: string): string | undefined {
+    return this.#reviews.get(sessionId);
+  }
+  readonly #loadingHistory = new Set<string>();
+
+  needsReview(sessionId: string): boolean {
+    return this.#reviews.has(sessionId);
+  }
+
+  continueWithoutMemory(sessionId: string): void {
+    this.#preparing.get(sessionId)?.abort();
+    this.#runtime?.setCheckpoint?.(sessionId);
+    this.#pins?.setReview(sessionId);
+    if (this.#reviews.delete(sessionId) && this.#threads.has(sessionId)) {
+      this.#update(sessionId, (thread) => thread);
+    }
+  }
+  readonly #preparing = new Map<string, AbortController>();
+
+  #abortPreparations(): void {
+    this.#receipts.clear();
+    this.#runtime?.clearCheckpoints?.();
+    for (const controller of this.#preparing.values()) controller.abort();
+  }
+
+  constructor(events: ConnectionEvents, memory?: OpenSessions, runtime?: TurnRuntime) {
+    this.#runtime = runtime;
     this.#events = events;
     this.#memory = memory;
   }
@@ -271,6 +375,23 @@ export class AgentConnection {
       .client({ name: "mjx-acp-viewer" })
       .onNotification(acp.methods.client.session.update, (ctx) => {
         this.#record(ctx.params, acp.methods.client.session.update);
+        const { sessionId, update } = ctx.params;
+        if (!this.#loadingHistory.has(sessionId) &&
+            (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
+          if (update.status === "completed" || update.status === "failed") {
+            this.#runtime?.observe?.(sessionId, update.status === "completed" ? "tool_completed" : "tool_failed", update.toolCallId);
+          }
+        }
+        if (this.#runtime && update.sessionUpdate === "compaction_update" && update.status === "completed") {
+          const seen = this.#compactions.get(sessionId) ?? new Set<string>();
+          if (!seen.has(update.compactionId) && !this.#loadingHistory.has(sessionId)) {
+            this.#runtime.observe?.(sessionId, "compaction_completed", update.compactionId);
+            this.#reviews.set(sessionId, update.compactionId);
+            this.#pins?.setReview(sessionId, update.compactionId);
+          }
+          seen.add(update.compactionId);
+          this.#compactions.set(sessionId, seen);
+        }
         // Into the thread this update names. One connection carries several
         // conversations — a fork leaves the original running, and the viewer
         // keeps more than one open deliberately — and each of them is somewhere
@@ -278,7 +399,7 @@ export class AgentConnection {
         this.#update(ctx.params.sessionId, (thread) => applyUpdate(thread, ctx.params));
       })
       .onRequest(acp.methods.client.session.requestPermission, (ctx) =>
-        this.#requestPermission(ctx.params),
+        this.#requestPermission(ctx.params, ctx.requestId),
       )
       .onRequest(acp.methods.client.elicitation.create, (ctx) =>
         // `ctx.requestId` is the JSON-RPC id, not anything in the params. It is
@@ -305,6 +426,9 @@ export class AgentConnection {
       this.#agent = connection.agent;
 
       connection.closed
+        .finally(() => {
+          if (this.#connection === connection) this.#abortPreparations();
+        })
         .then(() => {
           // A socket that was taken over has already been explained. Saying
           // "closed" now would replace the reason with the symptom.
@@ -335,7 +459,7 @@ export class AgentConnection {
       const initialized = await connection.agent.request(acp.methods.agent.initialize, {
         protocolVersion: acp.PROTOCOL_VERSION,
         clientCapabilities: {
-          session: { configOptions: { boolean: {} } },
+          session: { configOptions: { boolean: {} }, ...(this.#runtime ? { compaction: {} } : {}) },
           elicitation: { form: {}, url: {} },
         },
         clientInfo: { name: "mjx-acp-viewer", version: "0.1.0" },
@@ -456,6 +580,12 @@ export class AgentConnection {
 
     for (const sessionId of remembered) {
       if (sessionId === recorded) continue;
+      try {
+        await this.#restorePin(sessionId);
+      } catch {
+        // Keep the live agent attached; require resolution before any new turn.
+        this.#unresolvedPins.add(sessionId);
+      }
       this.#openSession(sessionId);
       if (await this.#replay(agent, sessionId)) continue;
       this.#forget(sessionId);
@@ -544,23 +674,25 @@ export class AgentConnection {
   async loadSession(session: TargetSession): Promise<string> {
     const { sessionId, cwd } = this.#target(session);
     if (!this.#agent) return sessionId;
+    const setup: acp.LoadSessionRequest = { sessionId, cwd, mcpServers: [] };
+    await this.#restorePin(sessionId);
+    const pinned = this.#botRuns.get(sessionId);
+    this.#applyPrompt(setup, pinned ? await withSkills(pinned.definition, pinned.binding, pinned.lesson, true) : undefined);
     const wasOpen = this.#threads.has(sessionId);
 
     this.#openSession(sessionId);
     this.#update(sessionId, () => emptyThread());
     this.#events.replaying(sessionId);
+    this.#loadingHistory.add(sessionId);
     try {
-      const loaded = await this.#agent.request(acp.methods.agent.session.load, {
-        sessionId,
-        cwd,
-        mcpServers: [],
-      });
+      const loaded = await this.#agent.request(acp.methods.agent.session.load, setup);
       this.#applySessionState(sessionId, loaded);
       return sessionId;
     } catch (error) {
       if (!wasOpen) this.#forget(sessionId);
       throw error;
     } finally {
+      this.#loadingHistory.delete(sessionId);
       this.#events.replaying(undefined);
     }
   }
@@ -576,10 +708,11 @@ export class AgentConnection {
   async resumeSession(session: TargetSession): Promise<string> {
     const { sessionId, cwd } = this.#target(session);
     if (!this.#agent) return sessionId;
-    const resumed = await this.#agent.request(acp.methods.agent.session.resume, {
-      sessionId,
-      cwd,
-    });
+    const setup: acp.ResumeSessionRequest = { sessionId, cwd };
+    await this.#restorePin(sessionId);
+    const pinned = this.#botRuns.get(sessionId);
+    this.#applyPrompt(setup, pinned ? await withSkills(pinned.definition, pinned.binding, pinned.lesson, true) : undefined);
+    const resumed = await this.#agent.request(acp.methods.agent.session.resume, setup);
     this.#openSession(sessionId);
     this.#update(sessionId, () => emptyThread());
     this.#applySessionState(sessionId, resumed);
@@ -612,6 +745,11 @@ export class AgentConnection {
     if (!this.#agent) return;
     const { sessionId } = this.#target(session);
     await this.#agent.request(acp.methods.agent.session.delete, { sessionId });
+    this.#botRuns.delete(sessionId);
+    this.#reviews.delete(sessionId);
+    this.#compactions.delete(sessionId);
+    this.#unresolvedPins.delete(sessionId);
+    this.#pins?.remove(sessionId);
     this.#forget(sessionId);
   }
 
@@ -640,18 +778,42 @@ export class AgentConnection {
    * The relay answers the *first* `session/new` of an attachment from its
    * recording; this is a later one, so it reaches the agent and really is new.
    */
-  async newSession(): Promise<string | undefined> {
+  async newSession(bot?: Pick<BotRun["definition"], "mode" | "instructions">): Promise<string | undefined> {
     if (!this.#agent) return undefined;
-    const session = await this.#agent.request(acp.methods.agent.session.new, {
-      // A new conversation belongs here, in the directory this connection was
-      // opened for — unlike a listed one, which brings its own.
-      cwd: this.#cwd,
-      mcpServers: [],
-    });
+    // A new session belongs to this connection's directory, not a listed one's.
+    const setup: acp.NewSessionRequest = { cwd: this.#cwd, mcpServers: [] };
+    this.#applyPrompt(setup, bot);
+    const session = await this.#agent.request(acp.methods.agent.session.new, setup);
+    if (this.#threads.has(session.sessionId) || this.#botRuns.has(session.sessionId)) {
+      throw new Error("Agent reused an existing session ID");
+    }
     this.#openSession(session.sessionId);
     this.#update(session.sessionId, () => emptyThread());
     this.#applySessionState(session.sessionId, session);
     return session.sessionId;
+  }
+
+  #applyPrompt(
+    setup: acp.NewSessionRequest | acp.LoadSessionRequest | acp.ResumeSessionRequest,
+    bot?: Pick<BotRun["definition"], "mode" | "instructions">,
+  ): void {
+    if (!bot) return;
+    if (setup.cwd !== this.#cwd) throw new Error("Bot session belongs to another workspace");
+    this.#validatePrompt(bot);
+    if (bot.mode !== "default") {
+      setup.systemPrompt = { mode: bot.mode, content: [{ type: "text", text: bot.instructions }] };
+    }
+  }
+
+  #validatePrompt(bot: Pick<BotRun["definition"], "mode" | "instructions">): void {
+    if (bot.mode === "default") {
+      if (bot.instructions) throw new Error("Default mode cannot apply bot instructions");
+      return;
+    }
+    if (this.#capabilities.systemPrompt[bot.mode] !== true) {
+      throw new Error(`Agent did not advertise ${bot.mode} system prompts`);
+    }
+    if (!bot.instructions.trim()) throw new Error("Missing system instructions");
   }
 
   /**
@@ -674,6 +836,13 @@ export class AgentConnection {
    * it twice would replace a live thread with an empty one.
    */
   #openSession(sessionId: string): void {
+    const pending = this.#resumed ? this.#pins?.review(sessionId) : undefined;
+    if (pending !== undefined && !this.#reviews.has(sessionId)) {
+      this.#reviews.set(sessionId, pending);
+      const seen = this.#compactions.get(sessionId) ?? new Set<string>();
+      seen.add(pending);
+      this.#compactions.set(sessionId, seen);
+    }
     this.#memory?.add(sessionId);
     if (this.#threads.has(sessionId)) return;
     this.#threads.set(sessionId, emptyThread());
@@ -688,6 +857,10 @@ export class AgentConnection {
    * listening for one.
    */
   #forget(sessionId: string): void {
+    // Dropping a tab leaves its session in history. Only deletion retires the pin.
+    this.#preparing.get(sessionId)?.abort();
+    this.#receipts.delete(sessionId);
+    this.#runtime?.setCheckpoint?.(sessionId);
     this.#memory?.remove(sessionId);
     if (!this.#threads.delete(sessionId)) return;
     for (const [key, pending] of this.#pendingElicitations) {
@@ -739,28 +912,95 @@ export class AgentConnection {
    * text and `resource_link` blocks, and the optimistic copy on screen has to
    * be the same blocks the agent will echo back.
    */
-  async prompt(sessionId: string, prompt: ContentBlock[]): Promise<void> {
-    if (!this.#agent) throw new Error("not connected");
+  async prompt(sessionId: string, prompt: ContentBlock[], reviewed?: string,
+    kind: "message" | "handoff" = reviewed === undefined ? "message" : "handoff",
+  ): Promise<StopReason> {
+    const approved = kind === "handoff" ? structuredClone(prompt) : undefined;
+    const agent = this.#agent;
+    if (!agent) throw new Error("not connected");
 
-    this.#update(sessionId, (thread) => appendUserPrompt(thread, prompt));
+    if (this.#unresolvedPins.has(sessionId)) {
+      throw new Error("Bot revision unavailable. Reload the session before sending.");
+    }
+    if (this.#preparing.has(sessionId)) throw new Error("turn already preparing");
+    const controller = this.#runtime ? new AbortController() : undefined;
+    if (controller) this.#preparing.set(sessionId, controller);
+    let request: Promise<StopReason> | undefined;
+    const dispatch = (blocks: ContentBlock[]): Promise<StopReason> => {
+      if (this.reviewId(sessionId) !== reviewed) return Promise.reject(new Error("Review memory after compaction"));
+      if (request) return Promise.reject(new Error("turn already dispatched"));
+      if (controller && this.#preparing.get(sessionId) !== controller) {
+        return Promise.reject(new Error("turn expired"));
+      }
+      if (controller?.signal.aborted) return Promise.reject(controller.signal.reason);
+      if (this.#agent !== agent) return Promise.reject(new Error("connection changed"));
+      if (approved) {
+        if (JSON.stringify(blocks) !== JSON.stringify(approved)) {
+          return Promise.reject(new Error("A hook changed the reviewed handoff"));
+        }
+        // Do not give a hook a mutable reference to the actual outbound payload.
+        blocks = approved;
+      }
+      this.#preparing.delete(sessionId);
+      // Keep the optimistic entry identical to what the relay records for replay.
+      this.#update(sessionId, (thread) => appendUserPrompt(thread, blocks));
+      // Only the ACP result can settle the thread, never a hook's return value.
+      request = agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: blocks })
+        .then((response) => {
+          const reason = response.stopReason as StopReason;
+          if (reviewed !== undefined && this.reviewId(sessionId) === reviewed && reason === "end_turn") {
+            this.#reviews.delete(sessionId);
+            this.#pins?.setReview(sessionId);
+          }
+          this.#update(sessionId, (thread) => this.#endTurn(sessionId, thread, reason));
+          return reason;
+        }, (error: unknown) => {
+          this.#update(sessionId, (thread) => this.#endTurn(sessionId, thread, thread.stopReason));
+          throw error;
+        });
+      return request;
+    };
     try {
-      const response = await this.#agent.request(acp.methods.agent.session.prompt, {
-        sessionId,
-        prompt,
-      });
-      this.#update(sessionId, (thread) =>
-        this.#endTurn(sessionId, thread, response.stopReason as StopReason),
-      );
-    } catch (error) {
-      this.#update(sessionId, (thread) => this.#endTurn(sessionId, thread, thread.stopReason));
-      throw error;
+      if (this.#runtime && controller) {
+        const { signal } = controller;
+        const cancelled = new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        const slot = this.#receipts.get(sessionId);
+        const receipt = slot ? (value: TurnReceipt) => {
+          if (this.#receipts.get(sessionId) !== slot) return;
+          slot.latest = value;
+          this.#update(sessionId, thread => ({ ...thread }));
+        } : undefined;
+        await Promise.race([
+          this.#runtime.run({ sessionId, prompt: structuredClone(prompt), signal, kind, receipt }, dispatch),
+          cancelled,
+        ]);
+        if (signal.aborted) return "cancelled";
+        if (!request) throw new Error("runtime did not dispatch the turn");
+        return await request;
+      }
+      return await dispatch(prompt);
+    } finally {
+      if (controller && this.#preparing.get(sessionId) === controller) {
+        this.#preparing.delete(sessionId);
+      }
     }
   }
 
   /** Asks the agent to abandon one conversation's turn. */
   async cancel(sessionId: string): Promise<void> {
+    const preparing = this.#preparing.get(sessionId);
+    if (preparing) {
+      preparing.abort();
+      return;
+    }
     if (!this.#agent) return;
     await this.#agent.notify(acp.methods.agent.session.cancel, { sessionId });
+    // Some harnesses wait for outstanding permission replies even after cancellation.
+    for (const [id, pending] of this.#pendingPermissions) {
+      if (pending.sessionId === sessionId) this.answerPermission(sessionId, id, null);
+    }
   }
 
   /** Switches a session's mode. */
@@ -800,16 +1040,15 @@ export class AgentConnection {
   /**
    * Answers an outstanding permission prompt.
    *
-   * The conversation it belongs to comes from the pending entry rather than
-   * from the caller: the card the user pressed knows the tool call, and the
-   * tool call is what the agent asked about.
+   * Tool call ids are local to a session. Only answer the exact request
+   * rendered by that tab, even when another tab uses the same tool id.
    */
-  answerPermission(toolCallId: string, optionId: string | null): void {
-    const pending = this.#pendingPermissions.get(toolCallId);
-    if (!pending) return;
+  answerPermission(sessionId: string, requestId: string | number, optionId: string | null): void {
+    const pending = this.#pendingPermissions.get(requestId);
+    if (!pending || pending.sessionId !== sessionId) return;
     pending.resolve(optionId);
-    this.#pendingPermissions.delete(toolCallId);
-    this.#update(pending.sessionId, (thread) => clearPermission(thread, toolCallId));
+    this.#pendingPermissions.delete(requestId);
+    this.#update(sessionId, (thread) => clearPermission(thread, pending.toolCallId));
   }
 
   /** Answers an outstanding elicitation. */
@@ -831,6 +1070,7 @@ export class AgentConnection {
 
   /** Closes the connection. */
   close(): void {
+    this.#abortPreparations();
     // Anything still waiting on a human will never be answered now; reject it
     // so the agent isn't left blocked on a dead socket.
     for (const { resolve } of this.#pendingPermissions.values()) resolve(null);
@@ -852,23 +1092,34 @@ export class AgentConnection {
    */
   #requestPermission(
     params: acp.RequestPermissionRequest,
+    requestId: string | number | null,
   ): Promise<acp.RequestPermissionResponse> {
     const toolCallId = params.toolCall.toolCallId;
     const sessionId = params.sessionId;
     this.#record(params, acp.methods.client.session.requestPermission);
+    if (requestId == null || this.#pendingPermissions.has(requestId)) {
+      return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    }
+    // A card can display only one request. Retire a superseded question.
+    for (const [id, pending] of this.#pendingPermissions) {
+      if (pending.sessionId === sessionId && pending.toolCallId === toolCallId) {
+        this.answerPermission(sessionId, id, null);
+      }
+    }
 
     this.#update(sessionId, (thread) =>
       attachPermission(
         thread,
         toolCallId,
-        { requestId: toolCallId, options: params.options },
+        { requestId, options: params.options },
         params.toolCall.title ?? "Permission required",
       ),
     );
 
     return new Promise((resolve) => {
-      this.#pendingPermissions.set(toolCallId, {
+      this.#pendingPermissions.set(requestId, {
         sessionId,
+        toolCallId,
         resolve: (optionId) => {
           resolve(
             optionId
@@ -888,6 +1139,13 @@ export class AgentConnection {
    * its own copy of the thread, so a reload agrees with what was on screen.
    */
   #endTurn(sessionId: string, thread: Thread, stopReason: StopReason | undefined): Thread {
+    // A request may have arrived between session/cancel and the terminal response.
+    for (const [id, pending] of this.#pendingPermissions) {
+      if (pending.sessionId !== sessionId) continue;
+      this.#pendingPermissions.delete(id);
+      pending.resolve(null);
+      thread = clearPermission(thread, pending.toolCallId);
+    }
     for (const [key, pending] of this.#pendingElicitations) {
       // Only this conversation's, and only the ones that have a conversation.
       // Another session's turn is still running, and a request-scoped question
@@ -991,6 +1249,9 @@ export class AgentConnection {
       // before `session/new` resolves, so this is always set by the time
       // `connect` reads it.
       this.#resumed = ctx.params.resumed === true;
+      if (this.#runtime && ctx.params.connectionId) {
+        this.#pins = botPins(ctx.params.agentId, ctx.params.cwd, ctx.params.connectionId);
+      }
       this.#events.agentInfo(ctx.params);
     });
 

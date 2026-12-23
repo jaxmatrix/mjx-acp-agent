@@ -75,6 +75,11 @@ jobs:
 
       - run: npm --prefix web ci
       - run: npm --prefix web run typecheck
+      - name: verify disposable server lifecycle
+        run: node --test web/scripts/check-server-lifecycle.mjs
+      # Vite resolves extensionless imports; the local pilot runs directly under Node.
+      - name: verify native pilot imports
+        run: node --input-type=module -e "await import('./web/src/acp/turnRuntime.ts'); await import('./web/src/acp/receipts.ts'); await import('./web/src/acp/handoff.ts')"
 
       # Includes the TypeScript half of the fixture-parity guard
       # (web/src/acp/fixture.test.ts): it folds the same

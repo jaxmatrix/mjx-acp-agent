@@ -473,6 +473,55 @@ async fn declining_permission_stops_short_of_the_terminal() {
 }
 
 #[tokio::test]
+async fn cancellation_does_not_need_a_permission_answer() {
+    let mut driver = driver_answering_everything();
+    let id = connect(&mut driver).await;
+    driver.cancel_when_asked = Some((
+        method::client::SESSION_REQUEST_PERMISSION.into(),
+        id.clone(),
+    ));
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        driver.request(
+            method::agent::SESSION_PROMPT,
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"go"}]}),
+        ),
+    )
+    .await
+    .expect("cancelled turn waited for permission");
+    assert_eq!(response["stopReason"], "cancelled");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_in_same_input_batch_is_not_lost() {
+    let mut driver = driver_answering_everything();
+    let id = connect(&mut driver).await;
+    let prompt = json!({"jsonrpc":"2.0","id":900,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"go"}]}});
+    let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}});
+    driver
+        .stdin
+        .write_all(format!("{prompt}\n{cancel}\n").as_bytes())
+        .await
+        .unwrap();
+    driver.stdin.flush().await.unwrap();
+    loop {
+        match driver.next_frame().await {
+            Frame::Response {
+                id: RequestId::Number(900),
+                payload: ResponsePayload::Result(body),
+            } => {
+                let response: Value = serde_json::from_str(body.get()).unwrap();
+                assert_eq!(response["stopReason"], "cancelled");
+                break;
+            }
+            frame => driver.handle(frame).await,
+        }
+    }
+    driver.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancelling_mid_turn_stops_within_a_beat() {
     // Real pacing, so there is a turn in flight to interrupt.
     let mut driver = Driver::spawn("1");

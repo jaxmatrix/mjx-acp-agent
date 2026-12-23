@@ -48,7 +48,7 @@ export function ToolCallCard({
 }: {
   toolCall: ToolCall;
   terminals: Terminals;
-  onPermission(toolCallId: string, optionId: string | null): void;
+  onPermission(requestId: string | number, optionId: string | null): void;
 }) {
   // Finished calls start collapsed: the interesting one is the one running.
   const [expanded, setExpanded] = useState(
@@ -144,7 +144,7 @@ export function ToolCallCard({
       {toolCall.awaitingPermission && (
         <PermissionPrompt
           options={toolCall.awaitingPermission.options}
-          onChoose={(optionId) => onPermission(toolCall.id, optionId)}
+          onChoose={(optionId) => onPermission(toolCall.awaitingPermission!.requestId, optionId)}
         />
       )}
     </div>

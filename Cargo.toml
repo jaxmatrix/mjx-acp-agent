@@ -7,6 +7,9 @@ members = [
     "crates/mjx-agent-auth",
     "crates/mjx-workspace",
     "crates/mjx-mcp",
+    "crates/mjx-task-store",
+    "crates/mjx-recall",
+    "crates/mjx-skills",
     "crates/mjx-acp-server",
     "crates/mjx-mock-agent",
 ]
@@ -26,6 +29,9 @@ mjx-agent-catalog = { path = "crates/mjx-agent-catalog" }
 mjx-agent-auth = { path = "crates/mjx-agent-auth" }
 mjx-workspace = { path = "crates/mjx-workspace" }
 mjx-mcp = { path = "crates/mjx-mcp" }
+mjx-task-store = { path = "crates/mjx-task-store" }
+mjx-recall = { path = "crates/mjx-recall" }
+mjx-skills = { path = "crates/mjx-skills" }
 
 # Same pin Zed uses (../zed/Cargo.toml:519). We consume this crate for its
 # schema types; the JSON-RPC relay itself works on raw frames.

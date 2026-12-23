@@ -38,6 +38,7 @@ mod mcp;
 mod mcp_host;
 mod relay;
 mod sessions;
+mod task_storage;
 mod workspace_interceptor;
 
 use agent_process::AgentProcess;
@@ -72,6 +73,67 @@ struct Args {
     /// config file.
     #[arg(long)]
     web_dir: Option<PathBuf>,
+
+    /// Enable local SQLite checkpoints in an existing private directory outside served roots.
+    #[arg(long)]
+    task_store_dir: Option<PathBuf>,
+
+    /// Expose one local checkpoint to the viewer. Requires exactly one workspace root.
+    #[arg(long, requires = "task_store_dir", num_args = 3, value_names = ["OWNER", "BOT", "TASK"])]
+    task_scope: Option<Vec<String>>,
+
+    /// Permanently retire local task memory. Repeat the exact scoped task ID.
+    #[arg(long, requires = "task_scope", conflicts_with_all = ["approve_lesson", "activate_lesson", "rollback_lesson"], num_args = 2, value_names = ["EXPECTED_REVISION", "CONFIRM_TASK"])]
+    retire_task: Option<Vec<String>>,
+
+    /// Prune superseded lesson versions and redact settled handoff destinations.
+    /// Specify positive days or 'keep' per category and repeat the scoped task ID.
+    #[arg(long, requires = "task_scope", conflicts_with_all = ["retire_task", "approve_lesson", "activate_lesson", "rollback_lesson"], num_args = 3, value_names = ["LESSON_DAYS", "HANDOFF_DAYS", "CONFIRM_TASK"])]
+    prune_task_history: Option<Vec<String>>,
+
+    /// Local correction review: off (default), observe or suggest.
+    #[arg(long, requires = "task_scope", value_parser = task_storage::parse_learning)]
+    learning: Option<mjx_task_store::learning::LearningMode>,
+
+    /// Operator-defined JSON line checks for a single approved skill.
+    #[arg(long, requires_all = ["skills_dir", "learning"])]
+    lesson_checks: Option<String>,
+
+    /// Record one local owner decision, then exit without starting a server.
+    #[arg(long, requires = "lesson_checks", num_args = 2, value_names = ["PROPOSAL", "OWNER_DIGEST"])]
+    approve_lesson: Option<Vec<String>>,
+
+    /// Activate an approved task-local lesson, then exit.
+    #[arg(long, requires = "lesson_checks", conflicts_with = "approve_lesson", num_args = 3, value_names = ["PROPOSAL", "OWNER_DIGEST", "EXPECTED_VERSION"])]
+    activate_lesson: Option<Vec<String>>,
+
+    /// Restore the task-local base even if the skill directory is unavailable.
+    #[arg(long, requires = "task_scope", conflicts_with_all = ["approve_lesson", "activate_lesson"], num_args = 2, value_names = ["SKILL", "EXPECTED_VERSION"])]
+    rollback_lesson: Option<Vec<String>>,
+
+    /// Trusted, read-only skill packages outside workspace and web roots.
+    #[arg(long, requires = "task_scope")]
+    skills_dir: Option<PathBuf>,
+
+    /// Workspace-relative file checked by the optional exact-file workflow.
+    #[arg(long, requires_all = ["task_scope", "expected_sha256"])]
+    verify_artifact: Option<PathBuf>,
+
+    /// Trusted expected digest for the workflow artifact.
+    #[arg(long, requires = "verify_artifact")]
+    expected_sha256: Option<String>,
+
+    /// Ordered JSON array of file, sha256 and optional approval requirements.
+    #[arg(long, requires = "task_scope", conflicts_with = "verify_artifact")]
+    workflow_plan: Option<String>,
+
+    /// Local OpenViking IP:port. Supply the scoped API key as one line on piped stdin.
+    #[arg(long, requires_all = ["task_scope", "recall_root"])]
+    openviking: Option<std::net::SocketAddr>,
+
+    /// The only OpenViking subtree this operator grants to the selected task.
+    #[arg(long, requires = "openviking")]
+    recall_root: Option<String>,
 
     /// Allow binding a non-loopback address. This server has no
     /// authentication: anyone who can reach the port can run commands as you.
@@ -227,6 +289,16 @@ async fn main() -> Result<()> {
         );
     }
 
+    if args.approve_lesson.is_some()
+        || args.activate_lesson.is_some()
+        || args.rollback_lesson.is_some()
+        || args.retire_task.is_some()
+        || args.prune_task_history.is_some()
+    {
+        println!("{}", task_storage::operator_decision(&args, &config).await?);
+        return Ok(());
+    }
+
     let registry = Catalog::fetch_registry(&config.registry_url, &config.cache_dir).await;
     let catalog = Catalog::with_cache_dir(
         &config.base_dir,
@@ -285,11 +357,68 @@ async fn main() -> Result<()> {
     // The bound address, not the requested one: with port 0 the OS picks, and
     // the actual port is the only useful thing to report.
     let bound = listener.local_addr().unwrap_or(bind);
+    let tasks = task_storage::open(
+        args.task_store_dir.as_deref(),
+        bound.ip(),
+        &state.config.workspace_roots,
+        &web_dir,
+    )
+    .await?;
+    if let (Some(worker), Some(scope)) = (&tasks, &args.task_scope) {
+        let recall = match (args.openviking, args.recall_root) {
+            (Some(address), Some(root)) => {
+                use std::io::{BufRead, IsTerminal, Read};
+                let stdin = std::io::stdin();
+                if stdin.is_terminal() {
+                    bail!("pipe the OpenViking credential to stdin; interactive entry is disabled");
+                }
+                let mut line = String::new();
+                stdin.lock().take(8193).read_line(&mut line)?;
+                if line.len() > 8192 {
+                    bail!("OpenViking credential too long");
+                }
+                Some(mjx_recall::Recall::new(
+                    address,
+                    &root,
+                    line.trim_end_matches(['\r', '\n']),
+                )?)
+            }
+            (None, None) => None,
+            _ => bail!("--openviking and --recall-root must be supplied together"),
+        };
+        app = app.merge(task_storage::routes(
+            worker,
+            scope,
+            &state.config.workspace_roots,
+            bound,
+            task_storage::Features {
+                learning: args.learning.unwrap_or_default(),
+                lesson_checks: args.lesson_checks.as_deref(),
+                recall,
+                skill_paths: args
+                    .skills_dir
+                    .as_deref()
+                    .map(|root| (root, web_dir.as_path())),
+                verifier: args
+                    .workflow_plan
+                    .as_deref()
+                    .map(task_storage::WorkflowPolicy::Ordered)
+                    .or_else(|| {
+                        args.verify_artifact
+                            .as_deref()
+                            .zip(args.expected_sha256.as_deref())
+                            .map(|(file, digest)| {
+                                task_storage::WorkflowPolicy::Single(file, digest)
+                            })
+                    }),
+            },
+        )?);
+    }
     tracing::info!("listening on http://{bound}");
 
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(interrupted())
-        .await?;
+        .await;
 
     // Agents outlive their sockets now, so at any moment there may be several
     // running with nobody watching them. They have to be ended here: a
@@ -297,6 +426,10 @@ async fn main() -> Result<()> {
     // terminals it started, which is exactly the orphan this feature is
     // supposed to avoid rather than create.
     state.shutdown_all().await;
+    if let Some(worker) = tasks {
+        worker.shutdown().await?;
+    }
+    served?;
     Ok(())
 }
 

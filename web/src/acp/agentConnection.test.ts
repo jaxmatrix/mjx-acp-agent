@@ -12,6 +12,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import { describe, expect, test, vi } from "vitest";
 
 import { AgentConnection, type ConnectionEvents, type OpenSessions } from "./agentConnection";
+import { runtimeForViewer } from "./turnRuntime";
 import type { Terminals } from "./terminals";
 import { emptyThread, type Thread } from "./types";
 
@@ -23,9 +24,11 @@ const YESTERDAY = [
 
 /** What the test agent was asked to do, so a test can assert on it. */
 interface AgentLog {
+  clientCapabilities?: unknown;
   methods: string[];
   loaded: string[];
   replayed: string[];
+  setup: unknown[];
   /** Every `session/prompt` the agent received, blocks and all. */
   prompts: acp.ContentBlock[][];
 }
@@ -44,7 +47,7 @@ function connectedAgent(
   /** Sessions whose turn parks on an unanswered question instead of ending. */
   parks: Set<string> = new Set(),
 ): { stream: acp.Stream; log: AgentLog; push: Push } {
-  const log: AgentLog = { methods: [], loaded: [], replayed: [], prompts: [] };
+  const log: AgentLog = { methods: [], loaded: [], replayed: [], setup: [], prompts: [] };
   let minted = 0;
   /** The agent's handle on the client, for anything it starts itself. */
   let client: acp.AgentContext | undefined;
@@ -70,6 +73,7 @@ function connectedAgent(
     .agent({ name: "fake-agent" })
     .onRequest(acp.methods.agent.initialize, async (ctx) => {
       log.methods.push("initialize");
+      log.clientCapabilities = ctx.params.clientCapabilities;
       client = ctx.client;
       // The server's announcement, which is what tells the browser it rejoined
       // an agent that was already running. Sent before the response, the way
@@ -111,7 +115,8 @@ function connectedAgent(
       } as never);
       return { stopReason: "end_turn" as const };
     })
-    .onRequest(acp.methods.agent.session.new, () => {
+    .onRequest(acp.methods.agent.session.new, (ctx) => {
+      log.setup.push(ctx.params);
       log.methods.push("session/new");
       // The first is the conversation this connection is anchored to, and the
       // one a reload is answered with from the relay's recording. Later ones
@@ -129,7 +134,13 @@ function connectedAgent(
         ],
       };
     })
+    .onRequest(acp.methods.agent.session.resume, (ctx) => {
+      log.setup.push(ctx.params);
+      log.methods.push("session/resume");
+      return {};
+    })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
+      log.setup.push(ctx.params);
       log.methods.push("session/load");
       log.loaded.push(`${ctx.params.sessionId}@${ctx.params.cwd}`);
       // ACP's rule, and the one a client gets wrong: a session belongs to the
@@ -172,6 +183,10 @@ function connectedAgent(
 
   app.connect({ readable: toAgent.readable, writable: toClient.writable });
   const push: Push = {
+    permission: (sessionId) => client!.request(acp.methods.client.session.requestPermission, {
+      sessionId, toolCall: { toolCallId: "shared", title: "Approve?" },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    }),
     update: (sessionId, update) =>
       client!.notify(acp.methods.client.session.update, { sessionId, update } as never),
     turnEnded: (sessionId, stopReason) =>
@@ -182,6 +197,7 @@ function connectedAgent(
 
 /** What a test can make the agent — or the server — say, after connecting. */
 interface Push {
+  permission(sessionId: string): Promise<acp.RequestPermissionResponse>;
   update(sessionId: string, update: unknown): Promise<void>;
   turnEnded(sessionId: string, stopReason: string): Promise<void>;
 }
@@ -274,6 +290,442 @@ async function connected(
     prompt: (blocks: acp.ContentBlock[]) => session.prompt(on(), blocks),
   };
 }
+
+test("identical tool call IDs cannot cross session or permission boundaries", async () => {
+  const { session, seen, push, on } = await connected();
+  const first = on();
+  const second = (await session.newSession())!;
+  const pending = (id: string) => {
+    const entry = seen.thread(id).entries.find(e => e.type === "toolCall");
+    return entry?.toolCall.awaitingPermission?.requestId;
+  };
+  const a = push.permission(first);
+  const b = push.permission(second);
+  await vi.waitFor(() => expect(pending(second)).toBeDefined());
+  const firstId = pending(first)!;
+  const secondId = pending(second)!;
+  expect(firstId).not.toBe(secondId);
+  session.answerPermission(first, secondId, "allow");
+  expect(pending(second)).toBe(secondId);
+  await session.cancel(first);
+  expect((await a).outcome).toEqual({ outcome: "cancelled" });
+  expect(pending(first)).toBeUndefined();
+  expect(pending(second)).toBe(secondId);
+  session.answerPermission(second, secondId, "allow");
+  expect((await b).outcome).toEqual({ outcome: "selected", optionId: "allow" });
+  const next = push.permission(second);
+  await vi.waitFor(() => expect(pending(second)).toBeDefined());
+  session.answerPermission(second, secondId, "allow");
+  expect(pending(second)).toBeDefined();
+  session.dropSession(second);
+  expect((await next).outcome).toEqual({ outcome: "cancelled" });
+  session.close();
+});
+
+describe("bot revision recovery", () => {
+  test.each(["malformed", "offline", "binding", "id", "revision", "archived", "unsupported"])(
+    "%s pin blocks only the affected session", async (failure) => {
+      const binding = crypto.randomUUID();
+      const ref = { binding, id: "audit", revision: 3 };
+      const raw = failure === "malformed" ? "not JSON" : JSON.stringify(ref);
+      const storage = { getItem: (key: string) => key.endsWith('"yesterday"]') ? raw : null };
+      const fetchRevision = vi.fn(async () => Response.json({
+        binding: failure === "binding" ? crypto.randomUUID() : binding,
+        bot: {
+          id: failure === "id" ? "other" : "audit",
+          revision: failure === "revision" ? 4 : 3,
+          archived: failure === "archived",
+          definition: { name: "Audit", mode: failure === "unsupported" ? "override" : "default",
+            instructions: failure === "unsupported" ? "Verify" : "" },
+        },
+      }, { status: failure === "offline" ? 503 : 200 }));
+      vi.stubGlobal("sessionStorage", storage);
+      vi.stubGlobal("fetch", fetchRevision);
+      try {
+        const agent = connectedAgent(LIFECYCLE, true);
+        const session = new AgentConnection(watcher().events, memory(["fresh", "yesterday"]), runtimeForViewer("?mjxRuntime=1"));
+        await session.connect({ agentId: "fake", cwd: "/w", resume: "c1" }, () => agent.stream);
+        expect(fetchRevision).toHaveBeenCalledTimes(failure === "malformed" ? 0 : 1);
+        await expect(session.prompt("yesterday", [])).rejects.toThrow(/revision unavailable/);
+        expect(session.botRun("yesterday")).toBeUndefined();
+        await session.prompt("fresh", [{ type: "text", text: "independent" }]);
+        expect(agent.log.prompts).toHaveLength(1);
+        session.close();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+});
+
+describe("system prompt negotiation", () => {
+  test.each(["loadSession", "resumeSession"] as const)("%s keeps pinned lesson after rollback but blocks new launches", async method => {
+    const { session, log } = await connected({ loadSession: true, sessionCapabilities: { resume: {}, systemPrompt: {} } });
+    const binding = crypto.randomUUID();
+    const lesson = { skill: "review", version: 1, digest: "b".repeat(64) };
+    const pins = ["base", "review"].map(name => ({ name, version: null, required_by: name === "base" ? "review" : null, digest: "a".repeat(64) }));
+    const run = { binding, lesson, id: "audit", revision: 1, definition: { name: "Audit", mode: "append" as const,
+      instructions: "Start", skills: { requested: ["review"], pins } } };
+    let active = true;
+    let drift = false;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url === "/api/task/skills") return Response.json({ binding, instructions: ["Dependency", "Base only"] });
+      expect(JSON.parse(String(init.body))).toEqual({ binding, skill: "review", pin: { version: 1, digest: lesson.digest } });
+      return Response.json({ binding, active, skill: "review", pin: { version: 1, digest: lesson.digest },
+        pins: [{ ...pins[0], digest: (drift ? "d" : "a").repeat(64) }, { ...pins[1], digest: lesson.digest }], instructions: "Base only\nLesson" });
+    });
+    try {
+      const id = await session.startBot(run);
+      expect(JSON.stringify(log.setup.at(-1))).toMatch(/Dependency.*Base only.*Lesson/);
+      active = false;
+      session.dropSession(id);
+      await session[method](id);
+      expect(JSON.stringify(log.setup.at(-1))).toContain("Lesson");
+      const count = log.setup.length;
+      await expect(session.startBot(run)).rejects.toThrow(/lesson/i);
+      active = true;
+      drift = true;
+      await expect(session.startBot(run)).rejects.toThrow(/lesson/i);
+      expect(log.setup).toHaveLength(count);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  test("bot launch checks skill bodies, preserves dependency order and refuses drift", async () => {
+    const { session, log } = await connected({ sessionCapabilities: { systemPrompt: {} } });
+    const binding = crypto.randomUUID();
+    const skills = { requested: ["review"], pins: ["verify", "review"].map(name => ({
+      name, version: "1.0", required_by: name === "verify" ? "review" : null, digest: "a".repeat(64),
+    })) };
+    const run = { binding, id: "audit", revision: 1, definition: {
+      name: "Audit", mode: "append" as const, instructions: "Start here", skills,
+    } };
+    const fetchSkills = vi.fn().mockResolvedValueOnce(Response.json({ binding, instructions: ["Inspect evidence", "Write report"] }))
+      .mockResolvedValueOnce(new Response(null, { status: 409 }));
+    vi.stubGlobal("fetch", fetchSkills);
+    try {
+      await session.startBot(run);
+      const setup = JSON.stringify(log.setup.at(-1));
+      expect(setup).toMatch(/Start here.*Inspect evidence.*Write report/);
+      expect(run.definition.instructions).toBe("Start here");
+      await expect(session.startBot(run)).rejects.toThrow(/skill/i);
+      await expect(session.startBot({ ...run, definition: { ...run.definition, mode: "default", instructions: "" } })).rejects.toThrow(/skill/i);
+      expect(log.setup).toHaveLength(2);
+      expect(fetchSkills).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+  test.each(["loadSession", "resumeSession"] as const)("%s preserves only the original scoped bot prompt", async (method) => {
+    const { session, log } = await connected({
+      loadSession: true,
+      sessionCapabilities: { resume: {}, systemPrompt: { mode: { override: {} } } },
+    });
+    const definition = { name: "Audit", mode: "override" as const, instructions: "Original" };
+    const id = await session.startBot({ id: "audit", revision: 3, definition });
+    definition.instructions = "Updated";
+    session.dropSession(id);
+    await session[method](id);
+    expect(log.setup.at(-1)).toMatchObject({
+      sessionId: id, systemPrompt: { mode: "override", content: [{ type: "text", text: "Original" }] },
+    });
+    expect(session.botRun(id)?.revision).toBe(3);
+    const before = log.setup.length;
+    await expect(session[method]({ sessionId: id, cwd: "/other" })).rejects.toThrow(/workspace/);
+    expect(log.setup).toHaveLength(before);
+    await session[method]("yesterday");
+    expect(log.setup.at(-1)).not.toHaveProperty("systemPrompt");
+    await session.deleteSession(id);
+    expect(session.botRun(id)).toBeUndefined();
+  });
+  test.each([null, true, [], {}, { mode: { override: true } }])(
+    "blocks strict override before session setup for %j", async (systemPrompt) => {
+      const { session, log } = await connected({ sessionCapabilities: { systemPrompt } });
+      await expect(session.newSession({ mode: "override", instructions: "Review" })).rejects.toThrow(/override/);
+      expect(log.methods.filter((m) => m === "session/new")).toHaveLength(1);
+    },
+  );
+
+  test.each(["append", "override"] as const)("sends advertised %s on a fresh session only", async (mode) => {
+    const systemPrompt = mode === "append" ? {} : { mode: { override: {} } };
+    const { session, log } = await connected({ sessionCapabilities: { systemPrompt } });
+    await session.newSession({ mode, instructions: "Verify totals" });
+    await session.newSession();
+    expect(log.setup).toEqual([
+      { cwd: "/w", mcpServers: [] },
+      { cwd: "/w", mcpServers: [], systemPrompt: { mode, content: [{ type: "text", text: "Verify totals" }] } },
+      { cwd: "/w", mcpServers: [] },
+    ]);
+  });
+});
+
+describe("opt-in turn runtime", () => {
+  test.each(["", "?mjxRuntime=0", "?mjxRuntime=false"])('direct chat by default: %s', (query) => {
+    expect(runtimeForViewer(query)).toBeUndefined();
+  });
+
+  test("checkpoint consent is local, revocable during preparation and cleared on tab drop", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    const session = new AgentConnection(watcher().events, undefined, runtimeForViewer("?mjxRuntime=1"));
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    const id = session.anchor!;
+    const other = (await session.newSession())!;
+    const binding = crypto.randomUUID();
+    const state = { objective: "review", next_step: "check", constraints: ["Read only"], outstanding_checks: [], unresolved_effects: [] };
+    const response = () => Response.json({ binding, revision: 3, state });
+    let release!: (value: Response) => void;
+    const fetcher = vi.fn(async () => response()).mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve; }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      session.setCheckpoint(id, { binding, revision: 3 });
+      const pending = session.prompt(id, []);
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      session.setCheckpoint(id, undefined);
+      release(response());
+      expect(await pending).toBe("cancelled");
+      expect(agent.log.prompts).toHaveLength(0);
+      session.setCheckpoint(id, { binding, revision: 3 });
+      await session.prompt(other, []);
+      await session.prompt(id, [{ type: "text", text: "Proceed" }]);
+      expect(agent.log.prompts).toEqual([[], [expect.objectContaining({ text: expect.stringContaining("Read only") }), { type: "text", text: "Proceed" }]]);
+      session.dropSession(id);
+      expect(session.checkpointRevision(id)).toBeUndefined();
+    } finally { vi.unstubAllGlobals(); session.close(); }
+  });
+
+  test("live event hooks isolate sessions, redact payloads and deduplicate terminal updates before after-turn", async () => {
+    const parks = new Set<string>();
+    const peer = connectedAgent(LIFECYCLE, false, undefined, parks);
+    const seen = watcher();
+    const observed: unknown[] = [];
+    const warn = vi.fn();
+    const runtime = runtimeForViewer("?mjxRuntime=1", { warn, hooks: [
+      { id: "broken", priority: 2, event: () => { throw new Error("private failure"); } },
+      { id: "audit", priority: 1, event: event => { observed.push(event); }, after: turn => { observed.push(turn); } },
+    ] });
+    const session = new AgentConnection(seen.events, undefined, runtime);
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => peer.stream);
+    const first = session.anchor!;
+    const other = (await session.newSession())!;
+    const tool = { sessionUpdate: "tool_call", toolCallId: "private-id", title: "private title", status: "completed" };
+    await peer.push.update(first, tool);
+    parks.add(first);
+    const pending = session.prompt(first, []);
+    await vi.waitFor(() => expect(seen.thread(first).entries.some(e => e.type === "elicitation")).toBe(true));
+    const question = seen.thread(first).entries.find(e => e.type === "elicitation");
+    if (!question) throw new Error("missing question");
+    await peer.push.update(other, tool);
+    await peer.push.update(first, { ...tool, toolCallId: "private-live" });
+    await peer.push.update(first, { sessionUpdate: "tool_call_update", toolCallId: "private-live", status: "completed" });
+    await peer.push.update(first, { sessionUpdate: "compaction_update", compactionId: "private-cycle", status: "completed" });
+    await vi.waitFor(() => expect(observed).toHaveLength(2));
+    session.answerElicitation(question.elicitation.requestId, { action: "cancel" });
+    expect(await pending).toBe("end_turn");
+    expect(observed).toMatchObject([
+      { sessionId: first, sequence: 1, event: "tool_completed" },
+      { sessionId: first, sequence: 2, event: "compaction_completed" },
+      { sessionId: first, outcome: "end_turn", observed: 2 },
+    ]);
+    expect(new Set(observed.map(e => (e as { turnId: string }).turnId)).size).toBe(1);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ stage: "event", hook: "broken" }));
+    expect(JSON.stringify([observed, warn.mock.calls])).not.toContain("private");
+    session.close();
+  });
+
+  test("the pilot flag serialises each session without blocking another", async () => {
+    const runtime = runtimeForViewer("?mjxRuntime=1");
+    expect(runtime).toBeDefined();
+    const parks = new Set<string>();
+    const agent = connectedAgent(LIFECYCLE, false, undefined, parks);
+    const seen = watcher();
+    const session = new AgentConnection(seen.events, undefined, runtime);
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    const first = session.anchor!;
+    const second = (await session.newSession())!;
+    parks.add(first);
+    const pending = session.prompt(first, [{ type: "text", text: "hold" }]);
+    await vi.waitFor(() => expect(agent.log.prompts).toHaveLength(1));
+    await expect(session.prompt(first, [])).rejects.toThrow("turn already active");
+    await session.prompt(second, [{ type: "text", text: "other" }]);
+    await session.prompt(second, [{ type: "text", text: "again" }]);
+    expect(agent.log.prompts).toHaveLength(3);
+    const question = seen.thread(first).entries.find((entry) => entry.type === "elicitation");
+    if (!question) throw new Error("missing question");
+    session.answerElicitation(question.elicitation.requestId, { action: "cancel" });
+    await pending;
+    expect(seen.thread(first).stopReason).toBe("end_turn");
+    session.close();
+  });
+
+  test("only a completed live compaction pauses the affected runtime session once", async () => {
+    const agent = connectedAgent(LIFECYCLE);
+    const session = new AgentConnection(watcher().events, undefined, runtimeForViewer("?mjxRuntime=1"));
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    expect(agent.log.clientCapabilities).toMatchObject({ session: { compaction: {} } });
+    const id = session.anchor!;
+    const other = (await session.newSession())!;
+    const update = (status: string, compactionId: string) =>
+      agent.push.update(id, { sessionUpdate: "compaction_update", status, compactionId });
+    await update("failed", "a");
+    await update("cancelled", "b");
+    await update("in_progress", "c");
+    await session.prompt(id, []);
+    await update("completed", "c");
+    await vi.waitFor(() => expect(session.needsReview(id)).toBe(true));
+    await expect(session.prompt(id, [])).rejects.toThrow(/review/i);
+    await session.prompt(other, []);
+    session.setCheckpoint(id, { binding: crypto.randomUUID(), revision: 1 });
+    session.continueWithoutMemory(id);
+    expect(session.checkpointRevision(id)).toBeUndefined();
+    await update("completed", "c");
+    await session.prompt(id, [{ type: "text", text: "continue" }]);
+    expect(session.needsReview(id)).toBe(false);
+    expect(agent.log.prompts).toEqual([[], [], [{ type: "text", text: "continue" }]]);
+    session.close();
+  });
+
+  test("a resumed session accepts only the latest reviewed compaction once", async () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (k: string) => items.get(k) ?? null,
+      setItem: (k: string, v: string) => items.set(k, v),
+      removeItem: (k: string) => items.delete(k),
+    });
+    const attach = async (resumed: boolean) => {
+      const peer = connectedAgent(LIFECYCLE, resumed);
+      const session = new AgentConnection(watcher().events, memory(["fresh"]), runtimeForViewer("?mjxRuntime=1"));
+      await session.connect({ agentId: "fake", cwd: "/w" }, () => peer.stream);
+      return { session, peer };
+    };
+    try {
+      const first = await attach(false);
+      const completed = { sessionUpdate: "compaction_update", status: "completed", compactionId: "one" };
+      await first.peer.push.update("fresh", completed);
+      await vi.waitFor(() => expect(first.session.needsReview("fresh")).toBe(true));
+      first.session.close();
+      const { session, peer } = await attach(true);
+      expect(session.needsReview("fresh")).toBe(true);
+      await peer.push.update("fresh", { ...completed, compactionId: "two" });
+      await vi.waitFor(() => expect(session.reviewId("fresh")).toBe("two"));
+      const blocks = [{ type: "text" as const, text: "Reviewed checkpoint" }];
+      await expect(session.prompt("fresh", blocks, "one")).rejects.toThrow(/review/i);
+      await session.prompt("fresh", blocks, "two");
+      await expect(session.prompt("fresh", blocks, "two")).rejects.toThrow(/review/i);
+      expect(peer.log.prompts).toEqual([blocks]);
+      expect(session.needsReview("fresh")).toBe(false);
+      session.close();
+      const third = await attach(true);
+      expect(third.session.needsReview("fresh")).toBe(false);
+      third.session.close();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("direct chat does not opt into compaction", async () => {
+    const { log } = await connected();
+    expect(log.clientCapabilities).not.toHaveProperty("session.compaction");
+  });
+
+  test("an ordinary turn can add context but a reviewed handoff cannot be rewritten", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    const session = new AgentConnection(watcher().events, undefined, {
+      async run({ prompt }, dispatch) {
+        return dispatch([{ type: "text", text: "not reviewed" }, ...prompt]);
+      },
+    });
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    const blocks = [{ type: "text" as const, text: "approved" }];
+    await expect(session.prompt(session.anchor!, blocks, undefined, "handoff")).rejects.toThrow(/reviewed handoff/i);
+    expect(agent.log.prompts).toHaveLength(0);
+    await session.prompt(session.anchor!, blocks);
+    expect(agent.log.prompts).toEqual([[{ type: "text", text: "not reviewed" }, ...blocks]]);
+    session.close();
+  });
+
+  test("wraps one dispatch without editing the user's blocks", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    const finished = vi.fn();
+    const session = new AgentConnection(watcher().events, undefined, {
+      async run({ sessionId, prompt }, dispatch) {
+        const reason = await dispatch([{ type: "text", text: "context" }, ...prompt]);
+        finished(sessionId, reason);
+        return reason;
+      },
+    });
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    const blocks = [{ type: "text" as const, text: "review" }];
+    await session.prompt(session.anchor!, blocks);
+    expect(agent.log.prompts).toEqual([[{ type: "text", text: "context" }, ...blocks]]);
+    expect(blocks).toHaveLength(1);
+    expect(finished).toHaveBeenCalledExactlyOnceWith(session.anchor, "end_turn");
+  });
+
+  test("the agent owns the outcome and echoed context is not duplicated", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    const seen = watcher();
+    const session = new AgentConnection(seen.events, undefined, {
+      async run({ sessionId, prompt }, dispatch) {
+        const blocks: acp.ContentBlock[] = [{ type: "text", text: "context" }, ...prompt];
+        await dispatch(blocks);
+        await expect(dispatch(blocks)).rejects.toThrow("already dispatched");
+        for (const content of blocks) {
+          await agent.push.update(sessionId, { sessionUpdate: "user_message_chunk", content });
+        }
+        return "refusal";
+      },
+    });
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    const actual = await session.prompt(session.anchor!, [{ type: "text", text: "review" }]);
+    expect(actual).toBe("end_turn");
+    expect(agent.log.prompts).toHaveLength(1);
+    expect(seen.thread().stopReason).toBe("end_turn");
+    expect(seen.thread().entries).toHaveLength(1);
+    expect(seen.thread().entries[0]).toMatchObject({ content: agent.log.prompts[0] });
+  });
+
+  test("cancel while preparing prevents a late send and frees the session", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    const session = new AgentConnection(watcher().events, undefined, {
+      async run({ prompt }, dispatch) {
+        await ready;
+        return dispatch(prompt);
+      },
+    });
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    const id = session.anchor!;
+    const pending = session.prompt(id, [{ type: "text", text: "cancel me" }]);
+    await session.cancel(id);
+    release();
+    await pending;
+    await session.prompt(id, [{ type: "text", text: "next" }]);
+    expect(agent.log.prompts).toEqual([[{ type: "text", text: "next" }]]);
+  });
+
+  test("a rejected preparation cannot dispatch later", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    let delayed!: () => Promise<unknown>;
+    const session = new AgentConnection(watcher().events, undefined, {
+      async run({ prompt }, dispatch) {
+        delayed = () => dispatch(prompt);
+        throw new Error("blocked");
+      },
+    });
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    await expect(session.prompt(session.anchor!, [])).rejects.toThrow("blocked");
+    await expect(delayed()).rejects.toThrow("turn expired");
+    expect(agent.log.prompts).toEqual([]);
+  });
+
+  test("a blocked turn never reaches the agent", async () => {
+    const agent = connectedAgent(LIFECYCLE, false);
+    const session = new AgentConnection(watcher().events, undefined, {
+      async run() { throw new Error("missing approval"); },
+    });
+    await session.connect({ agentId: "fake", cwd: "/w" }, () => agent.stream);
+    await expect(session.prompt(session.anchor!, [])).rejects.toThrow("missing approval");
+    expect(agent.log.prompts).toEqual([]);
+  });
+});
 
 describe("a session that can reach its agent's history", () => {
   test("takes the lifecycle out of the handshake", async () => {

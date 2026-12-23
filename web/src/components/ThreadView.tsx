@@ -19,7 +19,7 @@ export function ThreadView({
   thread: Thread;
   /** The connection's terminals, not the thread's — see `acp/terminals.ts`. */
   terminals: Terminals;
-  onPermission(toolCallId: string, optionId: string | null): void;
+  onPermission(requestId: string | number, optionId: string | null): void;
   onElicitation(requestId: string | number, answer: ElicitationAnswer): void;
 }) {
   const bottom = useRef<HTMLDivElement>(null);

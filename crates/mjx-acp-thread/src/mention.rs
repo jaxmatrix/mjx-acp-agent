@@ -910,7 +910,7 @@ mod tests {
     #[cfg(windows)]
     macro_rules! path {
         ($literal:expr) => {
-            concat!("C:", $literal).replace('/', "\\").as_str()
+            &concat!("C:", $literal).replace('/', "\\")
         };
     }
     #[cfg(not(windows))]
@@ -922,7 +922,7 @@ mod tests {
     #[cfg(windows)]
     macro_rules! uri {
         ($literal:expr) => {
-            concat!("file:///C:", $literal.trim_start_matches("file://"))
+            &$literal.replacen("file:///", "file:///C:/", 1)[..]
         };
     }
 

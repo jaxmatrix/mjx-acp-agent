@@ -11,6 +11,20 @@ read files, write files, and execute commands.
 
 - **Loopback only.** The server binds `127.0.0.1:4321`. It will refuse to bind a
   non-loopback address unless you pass `--i-know-this-is-unauthenticated`.
+- **Local task storage is off by default.** `--task-store-dir` requires a
+  pre-existing, operator-only directory outside workspace and static web roots.
+  It only works on loopback, even with the non-loopback override. Keep this
+  directory private and free of links. SQLite data is not encrypted by MJX;
+  agents running as the same OS user are not isolated from it. The viewer's
+  runtime flag cannot enable storage or select a database. Adding
+  `--task-scope OWNER BOT TASK` exposes a single checkpoint via JSON POST to
+  `/api/task/checkpoint` and the selected bot's definition and revision history
+  via `/api/task/bot` for the one configured workspace root. Bot instructions
+  persist across edits and archiving; never put credentials in them. Use the exact
+  printed loopback origin. Host and Origin checks protect against cross-origin
+  browser requests, not local programs. All viewers of that origin share this
+  one scope. Use only on a trusted single-user machine, with trusted agents.
+  Only explicit saves persist data; never include secrets in checkpoint text.
 - **Filesystem jail.** `fs/read_text_file` and `fs/write_text_file` are
   canonicalised and rejected outside the workspace roots configured in
   `mjx.toml`. Symlinks are resolved before the check.

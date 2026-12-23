@@ -555,12 +555,24 @@ async fn dispatch(agent: Arc<Agent>, frame: Frame) {
         // runs for seconds, and `session/cancel` has to be read off stdin while
         // it does.
         Frame::Request { id, method, params } => {
+            let params: Value = params
+                .as_deref()
+                .and_then(|p| serde_json::from_str(p.get()).ok())
+                .unwrap_or(Value::Null);
+            // Register before reading another frame: a cancel can already be
+            // buffered behind this prompt before the spawned task starts.
+            let turn = if method == method::agent::SESSION_PROMPT
+                && let Some(session_id) = params["sessionId"].as_str()
+            {
+                Some(agent.begin_turn(session_id).await)
+            } else {
+                None
+            };
             tokio::spawn(async move {
-                let params: Value = params
-                    .as_deref()
-                    .and_then(|p| serde_json::from_str(p.get()).ok())
-                    .unwrap_or(Value::Null);
                 let reply = handle(&agent, &method, params).await;
+                if let Some(flag) = turn {
+                    flag.store(false, Ordering::Relaxed);
+                }
                 let frame = match reply {
                     Ok(result) => Frame::result(id, &result).expect("results serialize"),
                     Err(error) => Frame::error(id, error),
@@ -688,6 +700,13 @@ async fn handle(agent: &Arc<Agent>, method: &str, params: Value) -> Result<Value
                 Ordering::Relaxed,
             );
 
+            let mut sessions = json!({
+                "list": {}, "delete": {}, "fork": {}, "resume": {}, "close": {}
+            });
+            // Opt-in wire fixture only: no model is run by this scripted agent.
+            if std::env::args().any(|arg| arg == "--mock-append") {
+                sessions["systemPrompt"] = json!({});
+            }
             Ok(json!({
                 "protocolVersion": mjx_acp_core::PROTOCOL_VERSION,
                 "agentInfo": {
@@ -701,9 +720,7 @@ async fn handle(agent: &Arc<Agent>, method: &str, params: Value) -> Result<Value
                     // `{}` and not `true` for each: the schema reads anything
                     // that is not an object as "not supported", so a client
                     // would quietly offer none of this.
-                    "sessionCapabilities": {
-                        "list": {}, "delete": {}, "fork": {}, "resume": {}, "close": {}
-                    },
+                    "sessionCapabilities": sessions,
                     // Plain booleans, unlike `sessionCapabilities` above: in this
                     // version of the schema `McpCapabilities` is three `bool`s.
                     // `sse` is false on purpose, so a client that ignores what
@@ -894,9 +911,7 @@ async fn handle(agent: &Arc<Agent>, method: &str, params: Value) -> Result<Value
             // first thing said: a conversation nobody can tell apart in a list
             // is one nobody will open.
             title_and_record_prompt(agent, &session_id, &params);
-            let flag = agent.begin_turn(&session_id).await;
             let stop_reason = script::run_turn(agent, &session_id, &params).await;
-            flag.store(false, Ordering::Relaxed);
             Ok(json!({ "stopReason": stop_reason }))
         }
 

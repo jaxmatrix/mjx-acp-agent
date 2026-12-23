@@ -1,6 +1,25 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
-import { connectionsStore, focusStore, resumeStore, sessionStore } from "./resume";
+import { botPins, connectionsStore, focusStore, resumeStore, sessionStore } from "./resume";
+
+test("pins never include prompt text or cross an agent, workspace, connection or session", () => {
+  const storage = fakeStorage();
+  const pins = botPins("agent", "/w", "conn", storage);
+  const ref = { binding: crypto.randomUUID(), id: "review", revision: 3 };
+  const run = { ...ref, definition: { instructions: "private" } };
+  pins.set("session", run);
+  expect(JSON.parse(pins.get("session")!)).toEqual(ref);
+  const lesson = { skill: "review", version: 2, digest: "b".repeat(64) };
+  const pinnedRun = { ...ref, lesson: { ...lesson, instructions: "private" } };
+  pins.set("session", pinnedRun);
+  expect(JSON.parse(pins.get("session")!)).toEqual({ ...ref, lesson });
+  expect(pins.get("other")).toBeUndefined();
+  expect(botPins("other", "/w", "conn", storage).get("session")).toBeUndefined();
+  expect(botPins("agent", "/other", "conn", storage).get("session")).toBeUndefined();
+  expect(botPins("agent", "/w", "other", storage).get("session")).toBeUndefined();
+  pins.remove("session");
+  expect(pins.get("session")).toBeUndefined();
+});
 
 /** Enough of `Storage` to stand in for one, since there is no DOM here. */
 function fakeStorage(): Storage {
@@ -58,9 +77,15 @@ describe("the resume store", () => {
   });
 
   test("no storage at all is not an error", () => {
-    const store = resumeStore(undefined);
-    expect(() => store.set("mock", "/w", "c1")).not.toThrow();
-    expect(store.get("mock", "/w")).toBeUndefined();
+    // Modern Node provides sessionStorage too. Explicitly simulate its absence.
+    vi.stubGlobal("sessionStorage", undefined);
+    try {
+      const store = resumeStore();
+      expect(() => store.set("mock", "/w", "c1")).not.toThrow();
+      expect(store.get("mock", "/w")).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

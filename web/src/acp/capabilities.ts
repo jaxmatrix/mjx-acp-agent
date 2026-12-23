@@ -25,12 +25,14 @@ export interface AgentCapabilities {
   /** Whether `session/load` may be called at all. */
   loadSession: boolean;
   session: SessionCapabilities;
+  systemPrompt: { append: boolean; override: boolean };
 }
 
 /** An agent that has told us nothing, which is what to assume before it does. */
 export function noCapabilities(): AgentCapabilities {
   return {
     loadSession: false,
+    systemPrompt: { append: false, override: false },
     session: { list: false, delete: false, fork: false, resume: false, close: false },
   };
 }
@@ -52,6 +54,10 @@ export function agentCapabilitiesOf(response: unknown): AgentCapabilities {
 
   return {
     loadSession: capabilities.loadSession === true,
+    systemPrompt: {
+      append: offered(session.systemPrompt),
+      override: offered(record(record(session.systemPrompt).mode).override),
+    },
     session: {
       list: offered(session.list),
       delete: offered(session.delete),

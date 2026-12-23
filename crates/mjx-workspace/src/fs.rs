@@ -56,6 +56,46 @@ pub fn resolve_within(
     }
 }
 
+/// Fingerprint an existing workspace artifact without decoding or executing it.
+/// This establishes byte identity only, not correctness. Run on a blocking worker.
+pub fn artifact_digest(
+    roots: &[PathBuf],
+    path: &Path,
+    limit: u64,
+) -> Result<[u8; 32], WorkspaceError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let path = resolve_within(roots, path, true)?;
+    let io = |err: std::io::Error| WorkspaceError::Io(path.clone(), err.to_string());
+    let invalid = || {
+        WorkspaceError::Io(
+            path.clone(),
+            "expected a stable regular file within the byte limit".into(),
+        )
+    };
+    let meta = path.symlink_metadata().map_err(io)?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(invalid());
+    }
+    let file = std::fs::File::open(&path).map_err(io)?;
+    let before = file.metadata().map_err(io)?;
+    if !before.is_file() || before.len() > limit {
+        return Err(invalid());
+    }
+    let mut digest = Sha256::new();
+    let count =
+        std::io::copy(&mut (&file).take(limit.saturating_add(1)), &mut digest).map_err(io)?;
+    let after = file.metadata().map_err(io)?;
+    if count != before.len()
+        || count != after.len()
+        || before.modified().map_err(io)? != after.modified().map_err(io)?
+    {
+        return Err(invalid());
+    }
+    Ok(digest.finalize().into())
+}
+
 /// Reads a text file, optionally a slice of its lines.
 ///
 /// `line` is 1-based, matching the protocol. `limit` counts lines, not bytes.
@@ -267,6 +307,27 @@ pub fn write_text_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_digest_checks_workspace_file_type_and_byte_limit() {
+        let f = fixture();
+        let roots = std::slice::from_ref(&f.root);
+        let path = f.root.join("output.bin");
+        std::fs::write(&path, [0, 255, 42]).unwrap();
+        let before = artifact_digest(roots, &path, 3).unwrap();
+        assert!(artifact_digest(roots, &path, 2).is_err());
+        assert!(artifact_digest(roots, &f.root, 10).is_err());
+        assert!(artifact_digest(roots, &f.outside.join("secret.txt"), 100).is_err());
+        assert!(artifact_digest(roots, Path::new("output.bin"), 3).is_err());
+        std::fs::write(&path, [0, 255, 43]).unwrap();
+        assert_ne!(before, artifact_digest(roots, &path, 3).unwrap());
+        #[cfg(unix)]
+        {
+            let link = f.root.join("alias");
+            std::os::unix::fs::symlink(f.outside.join("secret.txt"), &link).unwrap();
+            assert!(artifact_digest(roots, &link, 100).is_err());
+        }
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,

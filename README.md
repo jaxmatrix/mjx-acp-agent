@@ -25,7 +25,345 @@ One WebSocket = one ACP connection = one agent subprocess. Both hops carry the
 same JSON-RPC frames, so the browser is an ordinary ACP client and the agent an
 ordinary ACP agent. Neither knows the other is remote.
 
+**Opt-in turn runtime.** Append `?mjxRuntime=1` to the viewer URL and reload
+before opening a connection. The browser then rejects overlapping prompts in
+the same session while allowing other sessions to continue. This pilot passes
+prompt blocks through unchanged and grants no new permissions. Remove the
+parameter and reload to return to direct chat. The flag alone does not enable storage.
+
+`runtimeForViewer` accepts an optional trusted application hook configuration.
+An enabled runtime snapshots up to 16 hooks and the warning callback at connection
+creation. Each hook needs a unique ID (1–64 ASCII letters, digits, `.`, `_` or `-`),
+a finite priority and at least one stage callback. Lower priorities run first;
+ties keep registration order. Optional `timeoutMs` must be an integer from 1 to
+5000 (default 1000). Direct chat skips registration and validation.
+Before hooks can block dispatch or prepend separate text blocks (16 KiB total).
+Event hooks receive ordered tool completion, tool failure and completed compaction
+notifications during a live turn, not tool arguments, output or history replay.
+Duplicate terminal IDs count once per turn. After hooks receive the ACP outcome,
+observed count and an incomplete flag for observer failure or overflow (128 events).
+These are observations, not verification or permission grants. Required preparation errors
+block dispatch; optional failures and observer errors produce metadata warnings.
+Deadlines bound asynchronous waits, not synchronous code or external side effects.
+The viewer registers no hooks by default. No imported code is loaded.
+**Task memory → Show turn receipts** keeps only the latest turn ID, type,
+outcome, observed event count, incomplete flag and hook warning stages in
+memory for this session. Clearing, closing the tab or disconnecting discards it.
+This is separate from the durable handoff reservation and does not store text.
+Choose **Task memory → Attach checkpoint to each message** to review the
+checkpoint and destination. Confirmation enables only that revision in the
+current session. **Stop attaching checkpoint** revokes it; dropping the tab,
+reloading the page or disconnecting also clears it. A changed checkpoint blocks
+ordinary sends until you revoke the old selection and optionally review again.
+The built-in `checkpointHook` checks the selected session, server binding and checkpoint revision before
+an ordinary prompt. It never retrieves optional sources. Handovers and reviewed
+compaction refreshes skip this hook; dispatch rejects any rewrite of those blocks.
+
+**Manual task memory.** Start the server with `--task-store-dir <private-dir>
+--task-scope <owner> <bot> <task>` and one configured workspace root. Use an
+existing private directory outside the workspace and web root. Open the printed
+loopback URL with `?mjxRuntime=1`, connect, then choose **Task memory**. Save
+an objective, pinned constraints, next step, checks and unresolved actions.
+Reload retrieves the saved revision. All tabs share this server-selected task;
+the task store saves no transcript. Automatic inclusion requires the separate
+per-session opt-in above.
+To transfer context, switch to the destination agent, open **Task memory →
+Preview handoff**, review the exact saved block and destination, enter your
+message and choose **Send to new session**. This starts a fresh harness-default
+conversation, not a bot launch. The destination receives the checkpoint and
+message, not the old thread. Resolve any uncertain actions first. Context over
+16 KiB is blocked rather than truncated.
+
+The scoped `POST /api/task/handoff` endpoint supports `load` (latest receipt),
+`begin` (reserve an intent), `finish` (report a terminal outcome), and
+`reconcile` (explicitly clear an uncertain operation after investigation).
+Mutations require the current server binding. A pending intent blocks another
+reservation even after restart. Receipts are client reports, not proof that a
+tool completed an action. The viewer waits for the matching receipt before
+sending the prompt. A lost response leaves the outcome uncertain; inspect the
+destination before explicitly reconciling. In **Task memory**, reload to see
+the latest receipt. If it is uncertain, check the destination session and any
+external effects, then choose **Mark reconciled** only after work has stopped.
+This clears the pending reservation without sending another prompt. It does
+not verify success or undo effects. Never automatically retry a send.
+See [SECURITY.md](SECURITY.md) before enabling storage.
+
+**One-shot local retention.** With `--task-store-dir` and `--task-scope OWNER BOT TASK`,
+use `--prune-task-history LESSON_DAYS HANDOFF_DAYS CONFIRM_TASK`. Repeat the task ID
+for confirmation. Choose positive days or `keep` independently for each category.
+For example, `--prune-task-history keep 30 audit` redacts agent and session names
+on settled handoffs older than 30 days for the scoped task `audit`. Receipt IDs,
+outcomes and pending destinations remain. Lesson pruning deletes superseded versions
+older than the cutoff, never the latest version per skill. Sessions pinned to a
+removed version cannot restore it. No automatic expiry runs. This does not purge
+checkpoints, workflow records, existing exports, backups or remote data.
+
+**Permanent local task retirement.** Stop active work and reconcile pending
+handoffs first. With the same workspace configuration, `--task-store-dir` and
+`--task-scope OWNER BOT TASK`, add `--retire-task EXPECTED_REVISION CONFIRM_TASK`.
+Repeat the exact task ID as `CONFIRM_TASK` and use the current checkpoint revision.
+This one-shot operator command removes the local checkpoint, handoff and workflow
+history, task counters, lessons and approvals. The task ID cannot be reused in
+that scope. Shared bot revisions and project recall exclusions remain. Task API
+requests for the retired scope return HTTP 410. When this page receives a 410
+it clears task panels, cancels pending task requests and blocks runtime sends.
+There is no push notification to idle tabs. Close old tabs and agent sessions:
+retirement cannot recall text already disclosed, clear browser copies, erase
+backups or delete OpenViking data. This is logical deletion, not secure erasure.
+
+**Optional OpenViking recall.** With task storage and scope configured, add
+`--openviking 127.0.0.1:1933 --recall-root viking://resources/reports` (replace
+with your trusted local endpoint and authorised subtree). Pipe one line from a
+credential manager to the server's standard input, using a read-only key scoped
+by OpenViking. Do not put the key in flags, the agent environment or project
+files. All local viewers of this server share the grant; this is not user
+authentication. Omit both flags to disable recall. JSON POST `/api/task/recall`
+accepts only `binding` from the checkpoint response and `query`. It returns up
+to five source abstracts, not full documents. No automatic queries or writes.
+Provider errors return 503 without disabling the local checkpoint API.
+Open **Task memory → Historical context** to search explicitly and inspect
+source URIs, abstracts and scores. **Include in handoff** adds only the checked
+URI and excerpt to the preview, not the query or score. Sending repeats the
+scoped search to confirm availability before and after reservation. A missing
+or changed source stops dispatch. **Forget locally** asks for confirmation and clears the results;
+search again to verify the exclusion.
+
+`POST /api/task/recall/forget` accepts `binding` and an in-scope `uri`.
+It hides the source subtree and parent summaries across bots and tasks for
+this owner and project. OpenViking overview and abstract URIs identify the
+containing subtree. The exclusion persists locally as path digests, not a copy
+of the excerpt. This does **not** delete the provider's data, copies under
+other URIs, or content previously disclosed to a viewer or agent.
+
+**Bot definitions.** With the same runtime and storage settings, open **Bot settings**
+to create, edit, clone, archive or restore the configured bot. Copy the ID shown
+after cloning to select that bot on a later server launch. **Start bot session**
+opens a new conversation on the displayed agent using the saved revision.
+Existing chats are unchanged. Unsupported modes are blocked, not downgraded.
+The session badge reports the mode sent, not the agent's internal prompt.
+The revision badge survives a same-tab reload when the relay resumes the same
+connection and session storage is available. Only revision references are saved
+in the tab; the definition is fetched from the server. A failed lookup blocks
+that conversation until restored. New connections do not inherit these pins.
+
+The same operator scope enables JSON POST `/api/task/bot`.
+`{"action":"load"}` returns `binding` and `bot` (null until created). Supply
+`revision` to load an immutable earlier version. Mutations require that
+`binding` plus `expected` (current revision, or zero to create). Use `save`
+with a `definition` containing `name`, `mode` and `instructions`, `archive`
+with `archived` true or false, or `clone` with a new `name`. A clone returns a
+fresh bot ID for a future `--task-scope`; it does not switch the active bot.
+These operations store definitions, not live ACP prompt changes.
+
 ---
+
+**Optional skill catalog.** With task scope configured, pass `--skills-dir`
+pointing at a trusted directory separate from the workspace and served files.
+Only use packages you are willing to disclose to all local viewers. Put one
+`SKILL.md` under each named directory. Optional YAML `metadata.version` and
+`metadata.mjx-requires` are strings; the latter lists comma-separated skill names.
+`POST /api/task/skills` accepts `index` for summaries, `resolve` with `binding`
+and `requested` names for dependency pins, then `load` with those fields and
+`pins` for checked instructions in dependency order. A changed package blocks
+loading. Restart to refresh the startup catalog. This API runs no scripts and
+never grants permissions or sends instructions to an agent by itself.
+
+A bot API save can include `definition.skills` with `requested` names and the
+complete `pins` returned by `resolve`. The server rechecks the graph and files
+before saving. Revision history and clones retain the lock, not skill bodies.
+In **Bot settings → Browse skills**, select packages and review their pinned
+dependencies before saving. Append or strict override is required. The viewer
+revalidates the lock before launching or restoring a session and includes
+verified instruction bodies in dependency order after the base instructions.
+Prompts above 32 KiB are rejected, never truncated. No scripts are run by MJX.
+
+## Sharing a bot
+
+In **Bot settings**, save edits before choosing **Preview export**. Review the
+instructions and every locked SKILL.md for sensitive text before choosing
+**Download package**. A digest detects changes, not a trustworthy author.
+
+**Import bot package** sends the selected JSON (up to 1 MiB) to the local
+server for inspection. **Install as new bot** requires a matching local skill
+catalog and creates a fresh ID at revision 1. Record the ID for `--task-scope`;
+the active bot does not switch. No history, grants or scripts are installed.
+The `/api/task/package` review ticket is single-use and expires after five
+minutes. Preview again if it expires.
+
+## Local correction review
+
+**Review repeated failures** checks the last 256 workflow events for the current
+checkpoint. Two distinct attempts must have failed the same SHA-256 check with
+matching stage, expected artifact and attribution. Observe shows only the failure
+code and sample event numbers. Suggest can also show a proposed constraint unless
+that text was rejected. **Add to draft** edits the local form only. Review it and
+choose **Save as correction** to start the existing correction process.
+
+In **Task memory**, save an edit as a correction, then select **Review correction**.
+In Suggest mode, choose one pinned constraint and select **Preview lesson**.
+Changing the selection or editing the checkpoint clears the preview. Saving a
+correction alone does not request a review.
+
+**Keep proposal** stores a local reference and content digest, not another copy
+of the constraint. Repeating this action on the same selection returns its ID.
+**Reject proposal** requires confirmation and suppresses identical text for this
+task, even if reordered in a later correction. Neither action activates a skill.
+`POST /api/task/learning/proposals` is available only in Suggest mode. Use
+`retain` with `binding`, `expected` and `constraint`, or `reject` with `binding`
+and the retained `id`.
+
+Learning review is off by default. With `--task-scope`, the operator can add
+`--learning observe` or `--learning suggest`. `POST /api/task/learning` accepts
+`binding`, `expected` (the current checkpoint revision) and an optional
+zero-based `constraint` index. Only the current checkpoint explicitly saved as
+a correction qualifies. Observe returns its revision without text. Suggest can
+also preview the selected constraint as a pending addition (up to 4096 bytes).
+The correction flag applies to the checkpoint, not every line: select only a
+constraint you intend to review. The endpoint does not persist drafts, send
+messages, evaluate suggestions or modify bots, skills or permissions.
+
+### Optional structural lesson checks
+
+After **Keep proposal**, choose **Check lesson** to compare the baseline and
+candidate for each target and control. **Evidence details** lists the test suite,
+skill and dependency digests. **Recheck evidence** repeats the checks and
+compares them with the displayed snapshot. If they differ, the viewer clears
+the old results. Matching results never activate a lesson.
+
+With `--learning suggest` and `--skills-dir`, pass `--lesson-checks` a JSON
+object with `skill` (the approved package name) and `cases` (2–64 entries).
+Each case has a unique `id`, a boolean `target` and a distinct lowercase `sha256`
+of one exact, nonblank UTF-8 instruction line without its newline. Include at
+least one target and one unrelated control. Use non-sensitive fixtures; command
+arguments are visible locally and short lines can be guessed from digests.
+
+`POST /api/task/learning/evaluate` accepts `binding`, retained proposal `id`
+and optionally the previous `evidence_digest` as `reviewed_digest`. A mismatch
+returns HTTP 409. The server rechecks the startup dependency lock, compares the selected
+skill body before and after the proposed addition and returns case results,
+pins and digests. Targets must change from absent to present and controls must
+remain present. This tests document contents, **not agent behavior**. Results
+are snapshots, not approval. No skill files are written.
+
+For an eligible lesson, inspect the proposed text and results. To record approval,
+run `mjx-acp-server` locally with the same configuration, task store, scope,
+skills directory, `--learning suggest` and identical `--lesson-checks` JSON,
+adding `--approve-lesson PROPOSAL_ID OWNER_DIGEST`. Use **Owner review** in
+Evidence details, not the temporary Snapshot digest. This one-shot command
+reruns the checks and exits without starting a listener or activating the lesson.
+There is no browser approval route. Local access to the operator account and
+private store is the trust boundary, not the digest or the owner label.
+
+To activate an approved lesson in the task store, replace the approval flag with
+`--activate-lesson PROPOSAL_ID OWNER_DIGEST EXPECTED_VERSION`. Use `0` for the
+first activation, then the version printed by the most recent rollback. The
+command repeats the checks and stores the selected instruction text and pins
+in the private database. It never edits the shared skill directory.
+
+Use `--rollback-lesson SKILL EXPECTED_VERSION` with the same task scope, store
+and workspace to record a new base version. Rollback does not require learning
+or access to the skill directory. It preserves earlier versions and their text.
+Stale versions fail. In Suggest mode with `--skills-dir`, the local endpoint
+`POST /api/task/learning/version` accepts `binding` and `skill` for the latest
+version, or an additional `pin` with `version` and `digest` for an exact read.
+It returns the verified instruction body, resolved pins and whether that lesson
+is currently active. Rollback preserves historical reads; rejection blocks them.
+In **Bot settings**, a saved bot with one requested skill (plus its locked
+dependencies) can use **Start with active lesson**. Review the skill text and
+confirm the destination before launch. Ordinary launches still use the base
+skill. Reload and resume use the original version and digest, not the latest
+lesson; missing or rejected pins block restoration.
+
+## Local workflow outcome report (optional)
+
+As the database operator, run `uv run --no-project scripts/outcome_report.py DATABASE OWNER BOT PROJECT TASK`
+against a trusted schema 6–12 database. Pass `--all-tasks` instead of `TASK` to
+aggregate across all tasks for `(OWNER, BOT, PROJECT)` without bleeding runs across
+tasks. Optional filters `--task-class`, `--agent` and `--revision` narrow runs after
+run grouping so retry and recovery counts stay intact. The IDs filter the scope; they
+are not access controls. The separate process reads at most 100,000 committed workflow
+events (refusing larger reports), closes SQLite and aggregates workflow metadata in
+memory using DuckDB. It does not copy bot instructions or conversation text.
+
+Each first-stage start counts once. Only completed plans count as verified passes;
+explicit failures count as failures. `cancelled` and `interrupted` runs are reported
+separately from `unknown` (all other endings). `pass_rate` excludes non-decided runs
+and is `null` without decided runs, paired with `pass_rate_status` (`"not enough evidence"`
+or `"computed"`). Top-level `evidence_kind` is always `"observational"`. `verification_retries`
+counts rechecks after a block, including those that produced evidence but stayed blocked.
+`verification_recoveries` counts only those that reached verified or awaiting
+approval. Missing artifacts produce no verification evidence and do not count
+as completed rechecks.
+These are historical observations, not controlled comparisons or proof of current
+artifact validity. Schema 7 adds task-wide `recall_failures` and the subset
+`recall_timeouts` since upgrade. Only counts are retained, not queries or results.
+Invalid requests are excluded. Schema 6 omits these fields. Schema 8 counts
+only checkpoint updates explicitly marked `"correction": true` in a save
+request. In **Task memory**, edit an existing checkpoint and choose **Save as
+correction** to mark just that revision. This does not send a message or change
+bot instructions. Ordinary saves and migrated receipts are not corrections. Replaying
+the same event cannot relabel it. Workflow `start` requests may include
+`attribution` with `agent`, `bot` and `revision`. MJX checks the scoped bot
+revision and keeps that reference across stages. The agent ID is client-reported,
+not verification evidence. In **Task memory → Workflow verification**, select
+**Start with attribution** to record the connected session’s agent ID, bot ID
+and pinned revision. **Start stage** remains unattributed. If any run is
+attributed, `by_attribution` groups outcomes by starting agent, bot revision and optional
+lesson pin, with a separate null group for unattributed runs. Lesson runs show
+the effective skill digest, not the base digest. Each group lists historical
+skill names, versions and digests in lock order. `skills: null` means the revision
+is unavailable or unknown; `[]` means no skills were pinned. Each run counts
+once regardless of dependencies. Corrections and recall counters stay task-wide.
+
+Either start button accepts an optional **Task class** such as `audit.v1`
+(`task_class` in the API; 1–64 ASCII letters, digits, dots, underscores or hyphens).
+Use non-sensitive labels: the label is stored with the run and printed in reports.
+It cannot change between stages or affect verification. If any run has a class,
+`by_task_class` reports a separate breakdown with a null group for unlabeled runs.
+Do not add it to `by_attribution`: both describe the same runs.
+
+## Exact-file workflow gate
+
+With `--task-scope` configured, add `--verify-artifact report.txt` and
+`--expected-sha256 <trusted-64-hex-digest>` to check a known output. The path
+is relative to the workspace root. This checks byte identity only, not the
+meaning of an arbitrary report. Only regular files up to 64 MiB are supported.
+
+In runtime mode, save a checkpoint and open **Task memory → Workflow verification**.
+Start the stage, submit it for verification, then choose **Verify file**. If the
+file is missing or changed, correct it and verify again. **Complete stage** is
+only offered after verification. Cancelling a stage does not cancel an agent turn.
+
+Alternatively, pass `--workflow-plan` with a JSON array of 1–32 distinct
+artifacts in order. Each object requires `file` and `sha256` and can set
+`approval` to true. Do not combine with `--verify-artifact`. After verification,
+protected stages require an explicit `approve` API action before `complete`.
+The server checks the file again on both actions. Completing an intermediate
+stage starts the next stage, not an agent turn. A changed plan blocks old
+attempts. Approval is a local operator action, not authenticated proof of
+identity; use only with trusted users and processes.
+
+POST `{"action":"load"}` to `/api/task/workflow` for the current state. Send
+`start`, `submit`, `verify`, `complete`, `cancel` or `fail` with the returned
+`binding` and `expected` sequence. Start requires a saved checkpoint. Submit
+only requests verification; the server reads the file at verification and
+again at completion. Evidence expires after five minutes. A missing or changed
+file blocks progress. Correct the file and verify again. This optional gate
+controls workflow status, not the agent's ability to edit files.
+
+## Local pilot check
+
+After `cargo build --locked --workspace`, run `npm --prefix web run pilot:local`
+with Node 24+ and the same absolute `CARGO_TARGET_DIR` if customised. This uses
+an isolated database and disposable loopback servers. It times two checkpoint
+reads and compilations, a durable handoff reservation and the runtime path up
+to dispatch. It checks unique pins across restarts and four scopes. `local-v2`
+also tests the opt-in ordinary-message checkpoint hook against the same preview.
+The first five samples per scope and path are warmups; the next 25 count towards
+separate 200 ms p95 thresholds for handoff and automatic context. Stage timings
+include the durable reservation; individual percentiles are not additive.
+This excludes the UI, agent session creation, provider recall,
+model calls and receipt finalisation. It is not a live harness compatibility test.
 
 ## Quick start
 

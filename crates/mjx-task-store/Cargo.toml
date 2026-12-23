@@ -1,0 +1,21 @@
+[package]
+name = "mjx-task-store"
+description = "Durable scoped task checkpoints, independent of ACP sessions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mjx-skills.workspace = true
+rusqlite = { version = "0.40.1", default-features = false, features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

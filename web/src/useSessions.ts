@@ -17,10 +17,12 @@ import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import type { Dispatch, RefObject } from "react";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 
-import { AgentConnection, type ConnectionStatus } from "./acp/agentConnection";
+import { AgentConnection, type BotRun, type ConnectionStatus } from "./acp/agentConnection";
 import { noCapabilities, type AgentCapabilities } from "./acp/capabilities";
 import { connectionsStore, focusStore, resumeStore, sessionStore } from "./acp/resume";
 import type { Terminals } from "./acp/terminals";
+import { reserveHandoff, type HandoffRequest } from "./acp/receipts";
+import { runtimeForViewer } from "./acp/turnRuntime";
 import {
   emptyThread,
   type AgentInfo,
@@ -331,11 +333,20 @@ export interface TabState {
   deleteSession(session: SessionInfo): void;
   closeSession(session: SessionInfo): void;
   newSession(): void;
+  botRun: BotRun | undefined;
+  startBot(bot: BotRun): Promise<void>;
+  needsReview: boolean;
+  turnReceipt: import("./acp/turnRuntime").TurnReceipt | null | undefined;
+  setTurnReceipts(enabled: boolean): void;
+  checkpointRevision: number | undefined;
+  setCheckpoint(pin?: { binding: string; revision: number }): void;
+  continueWithoutMemory(): void;
+  handoff(request: HandoffRequest): Promise<void>;
   prompt(prompt: ContentBlock[]): void;
   cancel(): void;
   setMode(modeId: string): void;
   setConfigOption(configId: string, value: string | boolean): void;
-  answerPermission(toolCallId: string, optionId: string | null): void;
+  answerPermission(requestId: string | number, optionId: string | null): void;
   answerElicitation(requestId: string | number, answer: ElicitationAnswer): void;
   /** Opens a new socket to this agent, taking it back from another tab. */
   reconnect(): void;
@@ -474,6 +485,7 @@ export function useSessions(): Viewer {
           dispatch({ type: "frame", key, entry: { ...entry, seq: (seq.current += 1), at: Date.now() } }),
       },
       memory,
+      runtimeForViewer(window.location.search),
     );
     connections.current.set(key, live);
 
@@ -725,11 +737,53 @@ function useCurrentTab(
     deleteSession: (info) => lifecycle((c) => c.deleteSession(info)),
     closeSession: (info) => lifecycle((c) => c.closeSession(info)),
     newSession: () => lifecycle((c) => c.newSession()),
+    botRun: live.botRun(sessionId),
+    needsReview: live.needsReview(sessionId),
+    turnReceipt: live.turnReceipt(sessionId),
+    setTurnReceipts: enabled => {
+      if (connections.current.get(key) === live) live.setTurnReceipts(sessionId, enabled);
+    },
+    checkpointRevision: live.checkpointRevision(sessionId),
+    setCheckpoint: pin => {
+      if (connections.current.get(key) === live) live.setCheckpoint(sessionId, pin);
+    },
+    continueWithoutMemory: () => live.continueWithoutMemory(sessionId),
+    startBot: async (bot) => {
+      if (connections.current.get(key) !== live) throw new Error("Connection changed");
+      const opened = await live.startBot(bot);
+      if (connections.current.get(key) !== live) throw new Error("Connection changed");
+      dispatch({ type: "focus", tab: { ...connectionOf(key), sessionId: opened } });
+      if (connection.capabilities.session.list) lifecycle(async () => {});
+    },
+    handoff: async ({ binding, revision, text, message, verify, refresh }) => {
+      const review = refresh ? live.reviewId(sessionId) : undefined;
+      if (refresh && review === undefined) throw new Error("Review expired");
+      await verify();
+      if (connections.current.get(key) !== live) throw new Error("Connection changed");
+      const opened = refresh ? sessionId : await live.newSession();
+      if (!opened) throw new Error("Session did not open");
+      const finish = await reserveHandoff({
+        binding, revision, session: opened, agent: tab.agentId, bytes: new TextEncoder().encode(text).length,
+      });
+      try {
+        await verify();
+        if (connections.current.get(key) !== live) throw new Error("Connection changed");
+        if (live.reviewId(opened) !== review) throw new Error("Compaction changed during review");
+      } catch (error) {
+        await finish("cancelled");
+        throw error;
+      }
+      dispatch({ type: "focus", tab: { ...connectionOf(key), sessionId: opened } });
+      // A lost response is not proof of failure. Leave the reservation uncertain.
+      void live.prompt(opened, [{ type: "text", text }, { type: "text", text: message }], review, "handoff")
+        .then(finish)
+        .catch(() => dispatch({ type: "error", key, message: "Handoff outcome uncertain. Check the destination before retrying." }));
+    },
     prompt,
     cancel: () => void live.cancel(sessionId),
     setMode: (modeId) => void live.setMode(sessionId, modeId),
     setConfigOption: (configId, value) => void live.setConfigOption(sessionId, configId, value),
-    answerPermission: (toolCallId, optionId) => live.answerPermission(toolCallId, optionId),
+    answerPermission: (requestId, optionId) => live.answerPermission(sessionId, requestId, optionId),
     answerElicitation: (requestId, answer) => live.answerElicitation(requestId, answer),
     reconnect,
     ...(connection.auth ? { auth: connection.auth } : {}),

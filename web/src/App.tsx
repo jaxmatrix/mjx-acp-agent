@@ -1,14 +1,18 @@
 /** The shell: pick an agent, then talk to it — as many at once as you like. */
 
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react";
+import { onTaskRetired, taskRetired } from "./acp/taskFetch";
 
 import { AgentPicker } from "./components/AgentPicker";
 import { AuthPanel } from "./components/AuthPanel";
+import { BotSettings } from "./components/BotSettings";
 import { Composer } from "./components/Composer";
 import { Inspector } from "./components/Inspector";
 import { SessionHistory } from "./components/SessionHistory";
 import { Sidebar } from "./components/Sidebar";
 import { TabStrip } from "./components/TabStrip";
+import { TaskMemory } from "./components/TaskMemory";
+import { runtimeEnabled } from "./acp/turnRuntime";
 import type { ConnectionStatus } from "./acp/agentConnection";
 import { useSessions, type TabState, type Viewer } from "./useSessions";
 
@@ -55,6 +59,7 @@ function Conversation({
   current: TabState;
   onAdd(): void;
 }) {
+  const retired = useSyncExternalStore(onTaskRetired, taskRetired);
   const [showInspector, setShowInspector] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const busy = current.thread.status === "generating";
@@ -102,6 +107,39 @@ function Conversation({
           </button>
         )}
         <StatusPill status={current.status} busy={busy} />
+        {retired && <p role="alert">Task retired locally. Close old sessions and reload with a new task scope.</p>}
+        {!retired && runtimeEnabled(window.location.search) && (
+          <>
+            {current.botRun && (
+              <span className="pill">
+                {current.botRun.definition.name} · r{current.botRun.revision} · {current.botRun.definition.mode === "default"
+                  ? "harness default" : `sent ${current.botRun.definition.mode}`}
+                {current.botRun.lesson && ` · ${current.botRun.lesson.skill} lesson v${current.botRun.lesson.version}`}
+              </span>
+            )}
+            <BotSettings
+              support={capabilities.systemPrompt}
+              agent={current.agentInfo?.name ?? current.tab.agentId}
+              ready={current.status.state === "ready"}
+              onStart={current.startBot}
+            />
+            {current.checkpointRevision !== undefined && <span className="pill">Auto-context · r{current.checkpointRevision}</span>}
+            <TaskMemory
+              sessionId={current.tab.sessionId}
+              attached={current.checkpointRevision}
+              turnReceipt={current.turnReceipt}
+              setTurnReceipts={current.setTurnReceipts}
+              setCheckpoint={current.setCheckpoint}
+              pin={current.status.state === "ready" && current.botRun?.binding ? {
+                binding: current.botRun.binding, agent: current.tab.agentId,
+                bot: current.botRun.id, revision: current.botRun.revision, lesson: current.botRun.lesson,
+              } : undefined}
+              reviewSession={current.needsReview ? current.tab.sessionId : undefined}
+              destination={`${current.agentInfo?.name ?? current.tab.agentId} · ${current.agentInfo?.cwd ?? current.tab.cwd}`}
+              handoff={current.status.state === "ready" && !viewer.tabs.some(viewer.busy) ? current.handoff : undefined}
+            />
+          </>
+        )}
         <button
           type="button"
           className="link-button"
@@ -150,6 +188,14 @@ function Conversation({
         </p>
       )}
 
+      {!retired && current.needsReview && !busy && (
+        <div className="callout" role="status">
+          This agent compressed its context. Open Task memory → Preview handoff to restore it here, or{" "}
+          <button type="button" className="link-button" onClick={current.continueWithoutMemory}>
+            Continue without adding memory
+          </button>
+        </div>
+      )}
       {current.replayingSessionId && <p className="callout">Replaying the conversation…</p>}
 
       <div className="app__body">
@@ -188,7 +234,7 @@ function Conversation({
           </Suspense>
           <Composer
             busy={busy}
-            ready={current.status.state === "ready"}
+            ready={!retired && current.status.state === "ready" && !current.needsReview}
             commands={current.thread.availableCommands}
             cwd={current.agentInfo?.cwd ?? current.tab.cwd}
             onSend={current.prompt}
